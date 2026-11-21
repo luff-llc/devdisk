@@ -143,10 +143,24 @@ enum Protection {
         }
     }
 
-    static func apply(_ findings: [Finding], _ o: Options, activity: Activity) -> [Finding] {
+    static func apply(_ findings: [Finding], _ o: Options, activity: Activity,
+                      leaseState: Result<[Lease], Error>) -> [Finding] {
+        let state: [Lease]
+        switch leaseState {
+        case .success(let leases):
+            state = leases
+        case .failure(let error):
+            return findings.map {
+                var finding = $0
+                finding.tier = .info
+                finding.action = .none
+                finding.reason = error.localizedDescription
+                return finding
+            }
+        }
         let index = InUseIndex(activity)
         let leases = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home), now: o.now)
-        let claims = Claims.live(LeaseStore(home: o.home), now: o.now)
+        let claims = Claims.live(state, now: o.now)
         return findings.map { finding in
             var finding = finding
             if let reason = cleanupProtection(finding.path, o, claims: claims) {

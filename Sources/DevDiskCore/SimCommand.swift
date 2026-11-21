@@ -58,6 +58,19 @@ enum SimCommand {
     }
 
     static func run(_ arguments: [String], store: LeaseStore = LeaseStore()) -> Int32 {
+        do {
+            return try run(arguments, using: store)
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
+    private static func fail(_ message: String) -> Int32 {
+        FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
+        return 2
+    }
+
+    private static func run(_ arguments: [String], using store: LeaseStore) throws -> Int32 {
         guard let verb = arguments.first, verb != "help", verb != "--help" else {
             print(usage)
             return 0
@@ -67,10 +80,6 @@ enum SimCommand {
         var owner: String?, deviceType: String?, runtime: String?, udid: String?
         var json = false, boot = false, apply = false, erase = false, keepBooted = false
 
-        func fail(_ message: String) -> Int32 {
-            FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
-            return 2
-        }
         while !args.isEmpty {
             let flag = args.removeFirst()
             func value() -> String? { args.isEmpty ? nil : args.removeFirst() }
@@ -106,9 +115,9 @@ enum SimCommand {
 
         switch verb {
         case "status":
+            let leases = SimPlanner.active(try store.read(), now: now)
             let devices = SimHost.devices()
             let usage = SimHost.usage()
-            let leases = SimPlanner.active(store.read(), now: now)
             let rows = devices.map { d -> StatusRow in
                 let lease = leases.first { $0.id == d.udid }
                 return StatusRow(device: d, usage: usage[d.udid], owner: lease?.owner, leaseExpiresAt: lease?.expiresAt)
@@ -126,7 +135,7 @@ enum SimCommand {
                 return fail("no installed runtime supports device type \(deviceType)\(runtime.map { " on \($0)" } ?? "")")
             }
             // Selection and the lease write happen under one lock so two agents cannot take the same device.
-            let outcome: Result<Acquired, Refusal> = store.mutate { leases in
+            let outcome: Result<Acquired, Refusal> = try store.mutate { leases in
                 leases.removeAll { $0.expiresAt <= now }
                 var devices = SimHost.devices()
                 var created = false
@@ -193,7 +202,7 @@ enum SimCommand {
 
         case "renew":
             guard let owner else { return fail("renew needs --owner") }
-            let count: Int = store.mutate { leases in
+            let count: Int = try store.mutate { leases in
                 var n = 0
                 for i in leases.indices where leases[i].owner == owner && leases[i].expiresAt > now {
                     leases[i].expiresAt = now.addingTimeInterval(limits.leaseTTL)
@@ -206,7 +215,7 @@ enum SimCommand {
 
         case "release":
             guard owner != nil || udid != nil else { return fail("release needs --owner or --udid") }
-            let released: [Lease] = store.mutate { leases in
+            let released: [Lease] = try store.mutate { leases in
                 let match = leases.filter { $0.kind == "simulator" && ($0.owner == owner || $0.id == udid) }
                 leases.removeAll { match.contains($0) }
                 return match
@@ -223,7 +232,7 @@ enum SimCommand {
             return 0
 
         case "reap":
-            let leases: [Lease] = store.mutate { leases in
+            let leases: [Lease] = try store.mutate { leases in
                 if apply { leases.removeAll { $0.expiresAt <= now } }
                 return leases
             }

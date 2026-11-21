@@ -33,8 +33,12 @@ public enum Claims {
         return nil
     }
 
-    public static func live(_ store: LeaseStore, now: Date = Date()) -> [Lease] {
-        store.read().filter { $0.kind.hasPrefix(prefix) && $0.expiresAt > now }
+    public static func live(_ store: LeaseStore, now: Date = Date()) throws -> [Lease] {
+        live(try store.read(), now: now)
+    }
+
+    static func live(_ leases: [Lease], now: Date) -> [Lease] {
+        leases.filter { $0.kind.hasPrefix(prefix) && $0.expiresAt > now }
     }
 
     public static func kind(of lease: Lease) -> ClaimKind? { ClaimKind(rawValue: String(lease.kind.dropFirst(prefix.count))) }
@@ -42,9 +46,9 @@ public enum Claims {
     /// Claims (or renews) `paths` for `owner`. Paths are resolved, so /tmp and /private/tmp match.
     @discardableResult
     public static func claim(_ paths: [String], kind: ClaimKind, owner: String, ttl: TimeInterval,
-                             store: LeaseStore, now: Date = Date()) -> [Lease] {
+                             store: LeaseStore, now: Date = Date()) throws -> [Lease] {
         let resolved = paths.map(resolve)
-        return store.mutate { leases in
+        return try store.mutate { leases in
             leases.removeAll { $0.kind.hasPrefix(prefix) && resolved.contains($0.id) && $0.owner == owner }
             let added = resolved.map { Lease(owner: owner, kind: prefix + kind.rawValue, id: $0, createdAt: now,
                                              expiresAt: now.addingTimeInterval(ttl)) }
@@ -54,9 +58,9 @@ public enum Claims {
     }
 
     /// Drops claims without removing anything.
-    public static func release(owner: String, paths: [String]?, store: LeaseStore) -> Int {
+    public static func release(owner: String, paths: [String]?, store: LeaseStore) throws -> Int {
         let resolved = paths?.map(resolve)
-        return store.mutate { leases in
+        return try store.mutate { leases in
             let before = leases.count
             leases.removeAll { $0.kind.hasPrefix(prefix) && $0.owner == owner && (resolved?.contains($0.id) ?? true) }
             return before - leases.count
@@ -72,11 +76,22 @@ public enum Claims {
     /// nothing would be lost. A path that is excluded, leased in pressroom, claimed by someone else,
     /// or still in use is kept. The owner's claims are dropped afterwards, including on paths kept.
     public static func finish(owner: String, apply: Bool, options o: Options, store: LeaseStore,
-                              activity: Activity? = nil) -> [FinishResult] {
-        let mine = live(store).filter { $0.owner == owner } + store.read().filter {
-            $0.kind.hasPrefix(prefix) && $0.owner == owner && $0.expiresAt <= o.now
+                              activity: Activity? = nil) throws -> [FinishResult] {
+        guard apply else {
+            return finish(owner: owner, apply: false, options: o, leases: try store.read(), activity: activity)
         }
-        let others = live(store).filter { $0.owner != owner }
+        return try store.mutate { leases in
+            let results = finish(owner: owner, apply: true, options: o, leases: leases, activity: activity)
+            leases.removeAll { $0.kind.hasPrefix(prefix) && $0.owner == owner }
+            return results
+        }
+    }
+
+    private static func finish(owner: String, apply: Bool, options o: Options, leases: [Lease],
+                               activity: Activity?) -> [FinishResult] {
+        let claims = leases.filter { $0.kind.hasPrefix(prefix) }
+        let mine = claims.filter { $0.owner == owner }
+        let others = claims.filter { $0.owner != owner && $0.expiresAt > o.now }
         let pressroom = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home))
         let index = Protection.InUseIndex(activity ?? o.activity ?? Activity.current(home: o.home))
         var results: [FinishResult] = []
@@ -115,7 +130,6 @@ public enum Claims {
                 result("failed", error.localizedDescription)
             }
         }
-        if apply { _ = release(owner: owner, paths: nil, store: store) }
         return results
     }
 
@@ -142,15 +156,24 @@ enum ClaimCommand {
     """
 
     static func run(_ command: String, _ arguments: [String], store: LeaseStore = LeaseStore()) -> Int32 {
+        do {
+            return try run(command, arguments, using: store)
+        } catch {
+            return fail(error.localizedDescription)
+        }
+    }
+
+    private static func fail(_ message: String) -> Int32 {
+        FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
+        return 2
+    }
+
+    private static func run(_ command: String, _ arguments: [String], using store: LeaseStore) throws -> Int32 {
         var args = arguments
         var paths: [String] = []
         var owner = Claims.defaultOwner()
         var kind = ClaimKind.build, ttl = Claims.defaultTTL, apply = false, json = false, hook = false
         let home = FileManager.default.homeDirectoryForCurrentUser
-        func fail(_ message: String) -> Int32 {
-            FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
-            return 2
-        }
         while !args.isEmpty {
             let arg = args.removeFirst()
             func value() -> String? { args.isEmpty ? nil : args.removeFirst() }
@@ -187,22 +210,23 @@ enum ClaimCommand {
             guard let owner else { return fail("no owner: pass --owner or set DEVDISK_OWNER") }
             guard !paths.isEmpty else { return fail("claim needs at least one path") }
             for path in paths where !FileManager.default.fileExists(atPath: path) { return fail("\(path) does not exist") }
-            let added = Claims.claim(paths, kind: kind, owner: owner, ttl: ttl, store: store)
+            let added = try Claims.claim(paths, kind: kind, owner: owner, ttl: ttl, store: store)
             if json { print(String(decoding: (try? encoder.encode(added)) ?? Data(), as: UTF8.self)) }
             else { for lease in added { print("claimed \(lease.id) (\(kind.rawValue)) for \(owner) until \(ISO8601DateFormatter().string(from: lease.expiresAt))") } }
         case "claims":
-            let shown = arguments.contains("--owner") ? Claims.live(store).filter { $0.owner == owner } : Claims.live(store)
+            let live = try Claims.live(store)
+            let shown = arguments.contains("--owner") ? live.filter { $0.owner == owner } : live
             if json { print(String(decoding: (try? encoder.encode(shown)) ?? Data(), as: UTF8.self)) }
             else if shown.isEmpty { print("no live claims") }
             else { for c in shown { print("\(c.kind.dropFirst(Claims.prefix.count))\t\(c.owner)\t\(formatDuration(c.expiresAt.timeIntervalSinceNow)) left\t\(c.id)") } }
         case "unclaim":
             guard let owner else { return fail("no owner: pass --owner or set DEVDISK_OWNER") }
-            print("dropped \(Claims.release(owner: owner, paths: paths.isEmpty ? nil : paths, store: store)) claim(s)")
+            print("dropped \(try Claims.release(owner: owner, paths: paths.isEmpty ? nil : paths, store: store)) claim(s)")
         case "finish":
             guard let owner else { return fail("no owner: pass --owner, --hook, or set DEVDISK_OWNER") }
             var options = Options()
             options.excludes = Protection.loadExcludes(home: options.home)
-            let results = Claims.finish(owner: owner, apply: apply, options: options, store: store)
+            let results = try Claims.finish(owner: owner, apply: apply, options: options, store: store)
             if json { print(String(decoding: (try? encoder.encode(results)) ?? Data(), as: UTF8.self)) }
             else if results.isEmpty { if !hook { print("nothing claimed by \(owner)") } }
             else { for r in results { print("\(r.outcome)\t\(r.kind.rawValue)\t\(r.path)\t\(r.detail)") } }

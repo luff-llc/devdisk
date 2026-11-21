@@ -268,13 +268,13 @@ enum Rules {
 
     // MARK: Simulators
 
-    static func simulators(_ o: Options) -> [Finding] {
+    static func simulators(_ o: Options, leases: [Lease]) -> [Finding] {
         var findings: [Finding] = []
         var usedBy: [String: [String]] = [:]
         let iso = ISO8601DateFormatter()
         let limits = SimLimits()
         let temp = try? NSRegularExpression(pattern: limits.tempPattern)
-        let leased = Set(LeaseStore(home: o.home).read().filter { $0.expiresAt > o.now }.map(\.id))
+        let leased = Set(leases.filter { $0.expiresAt > o.now }.map(\.id))
         func age(_ value: Any?) -> Int? {
             (value as? String).flatMap(iso.date).map { max(0, Int(o.now.timeIntervalSince($0) / 86400)) }
         }

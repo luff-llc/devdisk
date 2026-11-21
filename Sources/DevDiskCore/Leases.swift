@@ -35,35 +35,85 @@ public struct LeaseStore: Sendable {
 
     public init(url: URL) { self.url = url }
 
-    public func read() -> [Lease] {
-        guard let data = try? Data(contentsOf: url) else { return [] }
+    public func read() throws -> [Lease] {
+        var metadata = stat()
+        if lstat(url.path, &metadata) != 0 {
+            let code = errno
+            if code == ENOENT { return [] }
+            throw StoreError("inspect lease state", at: url.path, reason: String(cString: strerror(code)))
+        }
+        guard (metadata.st_mode & S_IFMT) == S_IFREG else {
+            throw StoreError("read lease state", at: url.path, reason: "expected a regular file")
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([Lease].self, from: data)) ?? []
+        do {
+            let data = try Data(contentsOf: url)
+            return try decoder.decode([Lease].self, from: data)
+        } catch let error as DecodingError {
+            throw StoreError("decode lease state", at: url.path, reason: String(describing: error))
+        } catch {
+            throw StoreError("read lease state", at: url.path, reason: error.localizedDescription)
+        }
     }
 
-    /// Runs `body` with exclusive access to the leases and saves what it leaves behind.
+    /// Runs `body` under an exclusive lock and returns its result only after any changes are saved.
     @discardableResult
-    public func mutate<T>(_ body: (inout [Lease]) -> T) -> T {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let lock = open(url.path + ".lock", O_CREAT | O_RDWR, 0o644)
-        if lock >= 0 { flock(lock, LOCK_EX) }
-        defer {
-            if lock >= 0 {
-                flock(lock, LOCK_UN)
-                close(lock)
+    public func mutate<T>(_ body: (inout [Lease]) -> T) throws -> T {
+        let parent = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        } catch {
+            throw StoreError("prepare lease state", at: url.path,
+                             reason: "could not create directory \(parent.path): \(error.localizedDescription)")
+        }
+        let lockPath = url.path + ".lock"
+        let lock = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o644)
+        guard lock >= 0 else {
+            throw StoreError("open lease lock", at: lockPath, reason: String(cString: strerror(errno)))
+        }
+        defer { close(lock) }
+        var metadata = stat()
+        guard fstat(lock, &metadata) == 0 else {
+            throw StoreError("inspect lease lock", at: lockPath, reason: String(cString: strerror(errno)))
+        }
+        guard (metadata.st_mode & S_IFMT) == S_IFREG else {
+            throw StoreError("open lease lock", at: lockPath, reason: "expected a regular file")
+        }
+        while flock(lock, LOCK_EX) != 0 {
+            let code = errno
+            guard code == EINTR else {
+                throw StoreError("acquire lease lock", at: lockPath, reason: String(cString: strerror(code)))
             }
         }
-        var leases = read()
+        var leases = try read()
         let before = leases
         let result = body(&leases)
         if leases != before {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try? encoder.encode(leases).write(to: url, options: .atomic)
+            do {
+                try encoder.encode(leases).write(to: url, options: .atomic)
+            } catch {
+                throw StoreError("write lease state", at: url.path, reason: error.localizedDescription)
+            }
         }
         return result
+    }
+
+    private struct StoreError: LocalizedError {
+        let operation: String
+        let path: String
+        let reason: String
+
+        init(_ operation: String, at path: String, reason: String) {
+            self.operation = operation
+            self.path = path
+            self.reason = reason
+        }
+
+        var errorDescription: String? { "cannot \(operation) at \(path): \(reason)" }
     }
 }
 

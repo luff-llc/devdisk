@@ -61,9 +61,15 @@ public enum Scanner {
 
     static func scan(_ o: Options, include: (Finding) -> Bool) -> ScanReport {
         let started = Date()
+        let leaseState = Result { try LeaseStore(home: o.home).read() }
+        let leases: [Lease]
+        switch leaseState {
+        case .success(let state): leases = state
+        case .failure: leases = []
+        }
         let rules: [(Category, (Options) -> [Finding])] = [
             (.tmp, Rules.tmp), (.artifacts, Rules.artifacts), (.worktrees, Rules.worktrees), (.xcode, Rules.xcode),
-            (.simulators, Rules.simulators), (.caches, Rules.caches), (.caches, Rules.pressroom), (.browsers, Rules.browsers),
+            (.simulators, { Rules.simulators($0, leases: leases) }), (.caches, Rules.caches), (.caches, Rules.pressroom), (.browsers, Rules.browsers),
             (.agents, Rules.agents), (.models, Rules.models), (.containers, Rules.containers),
         ].filter { o.categories.contains($0.0) }
 
@@ -73,7 +79,7 @@ public enum Scanner {
             trace("rule \(rule.0.rawValue): \(found.count) candidates", since: ruleStart)
             return found
         }.flatMap { $0 }.filter(include)
-        findings = Protection.apply(findings, o, activity: o.activity ?? Activity.current(home: o.home))
+        findings = Protection.apply(findings, o, activity: o.activity ?? Activity.current(home: o.home), leaseState: leaseState)
 
         var cache = o.sizeCache.map { SizeCache(url: $0, ttl: o.sizeCacheTTL) }
         var sizes: [String: Int64] = [:]

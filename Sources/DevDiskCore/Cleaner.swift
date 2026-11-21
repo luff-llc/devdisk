@@ -56,7 +56,14 @@ public enum Cleaner {
             guard request.apply else { return result }
             // Claims and leases may change while other paths are being removed.
             let leases = options.pressroom ?? PressroomLeases.load(from: pressroomFolder)
-            let claims = Claims.live(claimStore)
+            let claims: [Lease]
+            do {
+                claims = try Claims.live(claimStore)
+            } catch {
+                result.outcome = "failed"
+                result.detail = error.localizedDescription
+                return result
+            }
             var protection = refusal(finding, options)
                 ?? Protection.cleanupProtection(finding.path, options, claims: claims)
                 ?? leases.refusal(finding.path)
@@ -119,10 +126,14 @@ public enum Cleaner {
                         .map { "covered by selected parent \($0.path); see its result" }
                     ?? "finding is unavailable for cleanup"
             } else {
-                detail = Protection.cleanupProtection(path, options, claims: Claims.live(claimStore))
-                    ?? (FileManager.default.fileExists(atPath: path)
-                        ? "path is not a finding in the current scan; check the scan roots and filters"
-                        : "path no longer exists")
+                do {
+                    detail = try Protection.cleanupProtection(path, options, claims: Claims.live(claimStore))
+                        ?? (FileManager.default.fileExists(atPath: path)
+                            ? "path is not a finding in the current scan; check the scan roots and filters"
+                            : "path no longer exists")
+                } catch {
+                    detail = error.localizedDescription
+                }
             }
             results.append(CleanResult(path: path, bytes: finding?.bytes ?? 0, tier: finding?.tier ?? .info,
                                        outcome: "skipped", detail: detail))
