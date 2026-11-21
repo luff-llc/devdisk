@@ -168,6 +168,33 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: active))
     }
 
+    func testAllowReviewKeepsActiveAndScheduledFindings() throws {
+        var o = try options([.artifacts])
+        let active = try make("home/projects/active/node_modules", daysOld: 30)
+        let scheduled = try make("home/projects/scheduled/node_modules", daysOld: 30)
+        let fresh = try make("home/projects/fresh/node_modules")
+        o.activity = Activity(workingDirectories: [active], scheduled: [scheduled])
+        let findings = Scanner.scan(o).findings
+        XCTAssertEqual(findings.count, 3)
+        XCTAssertTrue(findings.allSatisfy { $0.tier == .review })
+        XCTAssertEqual(findings.first { $0.path == active }?.reason, "a running process is working inside it")
+        XCTAssertEqual(findings.first { $0.path == scheduled }?.reason, "a LaunchAgent runs something inside it")
+        XCTAssertEqual(findings.first { $0.path == fresh }?.ageDays, 0)
+
+        o.activity?.commands = ["build-tool --output " + fresh]
+        var request = CleanRequest()
+        request.paths = [active, scheduled, fresh]
+        request.apply = true
+        request.allowReview = true
+
+        let results = Cleaner.clean(findings, request, options: o)
+        XCTAssertEqual(results.map(\.outcome), ["skipped", "skipped", "skipped"])
+        XCTAssertEqual(results.first { $0.path == active }?.detail, "a running process is working inside it")
+        XCTAssertEqual(results.first { $0.path == scheduled }?.detail, "a LaunchAgent runs something inside it")
+        XCTAssertEqual(results.first { $0.path == fresh }?.detail, "a running process refers to it on its command line")
+        XCTAssertTrue(request.paths.allSatisfy { fm.fileExists(atPath: $0) })
+    }
+
     func testCleaningArgumentsDoNotCountAsProcessUse() {
         let arguments = ["/usr/local/bin/devdisk", "clean", "--path", "/private/tmp/idle", "--apply"]
         let own = arguments.joined(separator: " ")

@@ -60,10 +60,7 @@ public enum Cleaner {
             var protection = refusal(finding, options)
                 ?? Protection.cleanupProtection(finding.path, options, claims: claims)
                 ?? leases.refusal(finding.path)
-            if protection == nil, activity?.activity.processInventoryAvailable == false {
-                protection = "could not check running processes"
-            }
-            if protection == nil, finding.tier == .safe, let activity {
+            if protection == nil, let activity {
                 protection = Protection.inUse(finding, activity)
                     ?? Protection.scheduledUse(finding, activity, options)
             }

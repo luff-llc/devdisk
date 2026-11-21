@@ -32,7 +32,7 @@ public enum DevDiskCommandLine {
       --category <name>     every safe finding in the category
       --all-safe            every safe finding in every category
       --path <path>         one specific finding, exactly as scan printed it
-      --allow-review        also remove review-tier findings that were selected
+      --allow-review        allow selected review-tier findings, subject to current protections
       --apply               actually remove; without it nothing is touched
 
     TIERS
