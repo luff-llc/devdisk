@@ -21,12 +21,10 @@ public struct CleanRequest: Sendable {
 public enum Cleaner {
     /// Chooses findings to remove. Only scan findings are ever eligible; arbitrary paths are not.
     public static func select(_ findings: [Finding], _ request: CleanRequest) -> [Finding] {
-        let paths = Set(request.paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        let paths = Set(request.paths.map(pathKey))
         let chosen = findings.filter { finding in
-            guard finding.action != .none, finding.tier != .info else { return false }
-            let named = paths.contains(URL(fileURLWithPath: finding.path).standardizedFileURL.path)
-            guard named || request.categories.contains(finding.category) else { return false }
-            return finding.tier == .safe || request.allowReview
+            let requested = request.categories.contains(finding.category) || paths.contains(pathKey(finding.path))
+            return requested && ineligibility(finding, request) == nil
         }
         // Drop findings nested inside another chosen one; removing the parent covers them.
         return chosen.filter { finding in
@@ -34,17 +32,49 @@ public enum Cleaner {
         }
     }
 
+    static func pathKey(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    private static func ineligibility(_ finding: Finding, _ request: CleanRequest) -> String? {
+        if finding.tier == .info || finding.action == .none { return finding.reason }
+        if finding.tier == .review && !request.allowReview {
+            return "review required: " + finding.reason
+        }
+        return nil
+    }
+
     public static func clean(_ findings: [Finding], _ request: CleanRequest, options: Options) -> [CleanResult] {
+        let selected = select(findings, request)
         let pressroomFolder = PressroomLeases.folder(home: options.home)
-        return select(findings, request).map { finding in
+        let claimStore = LeaseStore(home: options.home)
+        let activity = request.apply && !selected.isEmpty
+            ? Protection.InUseIndex(options.activity ?? Activity.current(home: options.home)) : nil
+        var results = selected.map { finding in
             var result = CleanResult(path: finding.path, bytes: finding.bytes, tier: finding.tier,
                                      outcome: "would-remove", detail: finding.reason)
             guard request.apply else { return result }
-            // A job may have started since the scan, so pressroom's leases are read again for every path.
+            // Claims and leases may change while other paths are being removed.
             let leases = options.pressroom ?? PressroomLeases.load(from: pressroomFolder)
-            if let refusal = refusal(finding, options) ?? leases.refusal(finding.path).map({ "skipped: " + $0 }) {
+            let claims = Claims.live(claimStore)
+            var protection = refusal(finding, options)
+                ?? Protection.cleanupProtection(finding.path, options, claims: claims)
+                ?? leases.refusal(finding.path)
+            if protection == nil, activity?.activity.processInventoryAvailable == false {
+                protection = "could not check running processes"
+            }
+            if protection == nil, finding.tier == .safe, let activity {
+                protection = Protection.inUse(finding, activity)
+                    ?? Protection.scheduledUse(finding, activity, options)
+            }
+            if let protection {
                 result.outcome = "skipped"
-                result.detail = refusal
+                result.detail = protection
+                return result
+            }
+            if finding.action == .delete && !FileManager.default.fileExists(atPath: finding.path) {
+                result.outcome = "skipped"
+                result.detail = "path no longer exists"
                 return result
             }
             switch finding.action {
@@ -82,6 +112,25 @@ public enum Cleaner {
             log(result, home: options.home)
             return result
         }
+        var reported = Set(results.map { pathKey($0.path) })
+        for path in request.paths where reported.insert(pathKey(path)).inserted {
+            let finding = findings.first { pathKey($0.path) == pathKey(path) }
+            let detail: String
+            if let finding {
+                detail = ineligibility(finding, request)
+                    ?? selected.first(where: { Files.contains($0.path, finding.path) })
+                        .map { "covered by selected parent \($0.path); see its result" }
+                    ?? "finding is unavailable for cleanup"
+            } else {
+                detail = Protection.cleanupProtection(path, options, claims: Claims.live(claimStore))
+                    ?? (FileManager.default.fileExists(atPath: path)
+                        ? "path is not a finding in the current scan; check the scan roots and filters"
+                        : "path no longer exists")
+            }
+            results.append(CleanResult(path: path, bytes: finding?.bytes ?? 0, tier: finding?.tier ?? .info,
+                                       outcome: "skipped", detail: detail))
+        }
+        return results
     }
 
     /// Last line of defence: direct deletes must stay strictly inside home or a temp directory.

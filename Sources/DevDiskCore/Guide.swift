@@ -6,15 +6,16 @@ enum Guide {
     folder or a worktree behind costs gigabytes, and nobody else knows it is safe to remove.
 
     Before heavy work (a fresh clone, a full build, a new simulator or worktree):
-    - Run `devdisk status --json`. `freeBytes` is free right now, the same figure as `df` and
-      pressroom's disk floor; `freeIncludingPurgeableBytes` adds space macOS may reclaim later and
-      is not something a build can count on. If `pressure` is `critical`, run `devdisk clean --all-safe --apply`
-      first. If it is still critical, stop and tell the user instead of building.
-    - Before a step that writes a known amount (a Release archive with its own DerivedData is
-      2-4 GB), run `devdisk status --need 4G`. It exits 0 when that fits above pressroom's floor,
-      and otherwise exits 3 and names the safe findings that would make room, with the exact
-      `devdisk clean --path ... --apply` command. Run that command only with the user's go-ahead
-      unless your instructions already allow cleaning safe findings.
+    - For a known write size, use `devdisk status --need 4G`. It checks current free space
+      against the size plus pressroom's floor (20 GiB by default). If the runner requires more
+      headroom, pass the higher floor, for example `--floor 30G`. Exit 0 means the job fits
+      above that floor even if the volume-wide pressure label is critical.
+    - Exit 3 lists safe findings and a command to recheck and clean them. Run it only with
+      the user's go-ahead unless your instructions already allow cleaning safe findings.
+      Then rerun the preflight to check the space actually freed.
+    - If you cannot estimate the write size, check `devdisk status --json` and pause before
+      heavy work when pressure is critical. `freeBytes` is the space available now, as in
+      `df`. `freeIncludingPurgeableBytes` includes space macOS may reclaim later.
 
     While working:
     - Put scratch clones and build output under the session's own temp directory, never loose in
@@ -51,7 +52,8 @@ enum Guide {
       command line, or a build tool that reads it (cargo, xcodebuild, swift-build, bun) is running.
     - For anything you are still using, claim it (`devdisk claim`). The exclusion list
       `~/.config/devdisk/exclude` is the user's: use it only when asked. A `!path` line there
-      makes an exception inside an excluded folder.
+      makes an exception inside an excluded folder. A claim cannot override an exclusion.
+      `finish --apply` reports kept paths and releases their claims.
 
     Cleaning up:
     - `devdisk scan --json` lists findings with a `tier`. `safe` is regenerable and unused;

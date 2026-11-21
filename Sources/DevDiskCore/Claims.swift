@@ -88,7 +88,7 @@ public enum Claims {
             guard FileManager.default.fileExists(atPath: path) else { result("gone", "already removed"); continue }
             let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
             if let refused = Cleaner.refusal(finding, o) { result("kept", refused); continue }
-            if let pattern = Protection.exclusion(for: path, o) { result("kept", "protected by the exclusion list (\(pattern))"); continue }
+            if let pattern = Protection.exclusion(for: path, o) { result("kept", "protected by the exclusion list (\(pattern)); claims do not override exclusions"); continue }
             if let why = pressroom.refusal(path) { result("kept", why); continue }
             if let other = covering(path, claims: others) { result("kept", "also claimed by \(other.owner)"); continue }
             if index.working.contains(path) { result("kept", "a running process is working inside it"); continue }
@@ -136,7 +136,8 @@ enum ClaimCommand {
     devdisk unclaim [<path>...] [--owner ID]   drop claims, removing nothing
     devdisk finish [--owner ID | --hook] [--apply] [--json]
         Remove what the owner claimed: build and scratch folders, and worktrees that are clean and
-        merged or pushed. A dry run unless --apply. --hook reads the owner from a Claude Code hook's
+        merged or pushed. Exclusions still apply. A dry run unless --apply, which releases the
+        owner's claims even for kept paths. --hook reads the owner from a Claude Code hook's
         JSON on standard input (SessionEnd), so it can run when a session ends.
     """
 

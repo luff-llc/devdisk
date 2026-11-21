@@ -56,6 +56,10 @@ func trace(_ message: String, since start: Date) {
 
 public enum Scanner {
     public static func scan(_ o: Options) -> ScanReport {
+        scan(o, include: { _ in true })
+    }
+
+    static func scan(_ o: Options, include: (Finding) -> Bool) -> ScanReport {
         let started = Date()
         let rules: [(Category, (Options) -> [Finding])] = [
             (.tmp, Rules.tmp), (.artifacts, Rules.artifacts), (.worktrees, Rules.worktrees), (.xcode, Rules.xcode),
@@ -68,7 +72,7 @@ public enum Scanner {
             let found = rule.1(o)
             trace("rule \(rule.0.rawValue): \(found.count) candidates", since: ruleStart)
             return found
-        }.flatMap { $0 }
+        }.flatMap { $0 }.filter(include)
         findings = Protection.apply(findings, o, activity: o.activity ?? Activity.current(home: o.home))
 
         var cache = o.sizeCache.map { SizeCache(url: $0, ttl: o.sizeCacheTTL) }

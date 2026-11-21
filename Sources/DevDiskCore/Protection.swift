@@ -9,6 +9,7 @@ public struct Activity: Sendable {
     /// Paths named by this user's LaunchAgents: jobs that run on a timer and so may not be
     /// running at the moment of the scan.
     public var scheduled: [String]
+    var processInventoryAvailable = true
 
     public init(commands: [String] = [], workingDirectories: [String] = [], scheduled: [String] = []) {
         self.commands = commands
@@ -17,10 +18,41 @@ public struct Activity: Sendable {
     }
 
     static func current(home: URL) -> Activity {
-        let commands = Shell.run("/bin/ps", ["-axo", "command="], timeout: 30).output
-            .split(separator: "\n").map(String.init)
-        return Activity(commands: commands, workingDirectories: Files.activeDirectories(),
-                        scheduled: scheduledPaths(home: home))
+        let processes = Shell.run("/bin/ps", ["-axww", "-o", "pid=,command="], timeout: 30)
+        let ownPID = getpid()
+        let rows = processes.output.split(separator: "\n").compactMap { line -> (Int32, String)? in
+            let fields = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard fields.count == 2, let pid = Int32(fields[0]) else { return nil }
+            return (pid, String(fields[1]))
+        }
+        let commands = processCommands(rows, ownPID: ownPID, parentPID: getppid(), arguments: CommandLine.arguments)
+        var activity = Activity(commands: commands, workingDirectories: Files.activeDirectories(),
+                                scheduled: scheduledPaths(home: home))
+        activity.processInventoryAvailable = processes.status == 0 && rows.contains { $0.0 == ownPID }
+        return activity
+    }
+
+    /// Keep other processes' arguments unless the immediate parent is a shell whose entire
+    /// command is this same cleanup invocation. Working directories are checked separately.
+    static func processCommands(_ rows: [(Int32, String)], ownPID: Int32, parentPID: Int32,
+                                arguments: [String]) -> [String] {
+        rows.compactMap { pid, command in
+            if pid == ownPID { return nil }
+            if pid == parentPID, isCleanupWrapper(command, arguments: arguments) { return nil }
+            return command
+        }
+    }
+
+    private static func isCleanupWrapper(_ command: String, arguments: [String]) -> Bool {
+        guard let executable = arguments.first, arguments.dropFirst().first == "clean" else { return false }
+        let fields = command.split(separator: " ", maxSplits: 2)
+        guard fields.count == 3, ["-c", "-fc"].contains(fields[1]),
+              ["sh", "bash", "zsh"].contains((String(fields[0]) as NSString).lastPathComponent) else { return false }
+        let quotedArguments = arguments.dropFirst().map(Shell.quote).joined(separator: " ")
+        let invocations = [executable, (executable as NSString).lastPathComponent].map {
+            Shell.quote($0) + " " + quotedArguments
+        }
+        return invocations.contains(String(fields[2]))
     }
 
     /// Every absolute path that appears in a LaunchAgent's program, arguments or working directory.
@@ -117,10 +149,10 @@ enum Protection {
         let claims = Claims.live(LeaseStore(home: o.home), now: o.now)
         return findings.map { finding in
             var finding = finding
-            if let claim = Claims.covering(finding.path, claims: claims) {
+            if let reason = cleanupProtection(finding.path, o, claims: claims) {
                 finding.tier = .info
                 finding.action = .none
-                finding.reason = "claimed by \(claim.owner) until \(ISO8601DateFormatter().string(from: claim.expiresAt)); its owner removes it with `devdisk finish`"
+                finding.reason = reason
                 return finding
             }
             if let lease = leases.covering(finding.path) {
@@ -133,12 +165,6 @@ enum Protection {
                 finding.tier = .review
                 finding.reason = reason
             }
-            if !o.excludes.isEmpty, let pattern = exclusion(for: finding.path, o) {
-                finding.tier = .info
-                finding.action = .none
-                finding.reason = "protected by the exclusion list (\(pattern))"
-                return finding
-            }
             if finding.tier == .safe, let reason = inUse(finding, index) ?? scheduledUse(finding, index, o) {
                 finding.tier = .review
                 finding.reason = reason
@@ -147,8 +173,19 @@ enum Protection {
         }
     }
 
+    static func cleanupProtection(_ path: String, _ o: Options, claims: [Lease]) -> String? {
+        if let pattern = exclusion(for: path, o) {
+            return "protected by the exclusion list (\(pattern)); claims do not override exclusions"
+        }
+        if let claim = Claims.covering(path, claims: claims) {
+            return "claimed by \(claim.owner) until \(ISO8601DateFormatter().string(from: claim.expiresAt)); its owner can use `devdisk finish`"
+        }
+        return nil
+    }
+
     /// Why a finding counts as in use, or nil.
     static func inUse(_ finding: Finding, _ index: InUseIndex) -> String? {
+        if !index.activity.processInventoryAvailable { return "could not check running processes" }
         let path = finding.path
         if index.working.contains(path) { return "a running process is working inside it" }
         // A build started from the project owns the project's build output.

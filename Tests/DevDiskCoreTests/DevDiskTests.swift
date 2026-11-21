@@ -124,8 +124,95 @@ final class DevDiskTests: XCTestCase {
         request.paths = [precious]
         request.allowReview = true
         request.apply = true
-        XCTAssertTrue(Cleaner.clean(Scanner.scan(o).findings, request, options: o).isEmpty)
+        let results = Cleaner.clean(Scanner.scan(o).findings, request, options: o)
+        XCTAssertEqual(results.map(\.outcome), ["skipped"])
+        XCTAssertTrue(results.first?.detail.contains("not a finding in the current scan") == true)
         XCTAssertTrue(fm.fileExists(atPath: precious))
+    }
+
+    func testExplicitCleanReportsEachSkippedPath() throws {
+        var o = try options([.artifacts])
+        let excluded = try make("home/projects/protected/app/node_modules", daysOld: 30)
+        let review = try make("home/projects/new/node_modules")
+        let absent = base.appendingPathComponent("home/projects/missing/node_modules").path
+        o.excludes = [base.appendingPathComponent("home/projects/protected").path]
+        var request = CleanRequest()
+        request.paths = [excluded, review, absent]
+
+        let results = Cleaner.clean(Scanner.scan(o).findings, request, options: o)
+        XCTAssertEqual(results.map(\.path), request.paths)
+        XCTAssertEqual(results.map(\.outcome), ["skipped", "skipped", "skipped"])
+        XCTAssertTrue(results[0].detail.contains("claims do not override exclusions"))
+        XCTAssertTrue(results[1].detail.hasPrefix("review required:"))
+        XCTAssertEqual(results[2].detail, "path no longer exists")
+    }
+
+    func testApplyRechecksClaimAndActivityAfterScan() throws {
+        var o = try options([.artifacts])
+        let claimed = try make("home/projects/claimed/node_modules", daysOld: 30)
+        let active = try make("home/projects/active/node_modules", daysOld: 30)
+        let findings = Scanner.scan(o).findings
+        XCTAssertEqual(findings.map(\.tier), [.safe, .safe])
+        Claims.claim([claimed], kind: .build, owner: "other-owner", ttl: 3600, store: LeaseStore(home: o.home))
+        o.activity = Activity(workingDirectories: [active])
+        var request = CleanRequest()
+        request.paths = [claimed, active]
+        request.apply = true
+        request.allowReview = true
+
+        let results = Cleaner.clean(findings, request, options: o)
+        XCTAssertEqual(results.map(\.outcome), ["skipped", "skipped"])
+        XCTAssertTrue(results.first { $0.path == claimed }?.detail.contains("claimed by other-owner") == true)
+        XCTAssertEqual(results.first { $0.path == active }?.detail, "a running process is working inside it")
+        XCTAssertTrue(fm.fileExists(atPath: claimed))
+        XCTAssertTrue(fm.fileExists(atPath: active))
+    }
+
+    func testCleaningArgumentsDoNotCountAsProcessUse() {
+        let arguments = ["/usr/local/bin/devdisk", "clean", "--path", "/private/tmp/idle", "--apply"]
+        let own = arguments.joined(separator: " ")
+        let wrapper = "zsh -fc devdisk clean --path /private/tmp/idle --apply"
+        let processes: [(Int32, String)] = [
+            (101, wrapper),
+            (105, own),
+            (108, "swift build --scratch-path /private/tmp/other"),
+            (111, "zsh -fc swift build --scratch-path /private/tmp/active")
+        ]
+        let commands = Activity.processCommands(processes, ownPID: 105, parentPID: 101, arguments: arguments)
+        let index = Protection.InUseIndex(Activity(commands: commands, workingDirectories: ["/private/tmp/cwd"]))
+        XCTAssertFalse(index.named.contains("/private/tmp/idle"))
+        XCTAssertTrue(index.named.contains("/private/tmp/active"))
+        XCTAssertTrue(index.named.contains("/private/tmp/other"))
+        XCTAssertTrue(index.working.contains("/private/tmp/cwd"))
+
+        let mixed = wrapper + " && swift build --scratch-path /private/tmp/idle"
+        let retained = Activity.processCommands([(101, mixed), (105, own)], ownPID: 105, parentPID: 101,
+                                                arguments: arguments)
+        XCTAssertEqual(retained, [mixed])
+        let unrelated = Activity.processCommands([(101, wrapper), (105, own)], ownPID: 105, parentPID: 102,
+                                                 arguments: arguments)
+        XCTAssertEqual(unrelated, [wrapper])
+    }
+
+    func testApplyKeepsFindingWhenProcessesCannotBeChecked() throws {
+        var o = try options([.artifacts])
+        let path = try make("home/projects/app/node_modules", daysOld: 30)
+        o.activity?.processInventoryAvailable = false
+        let findings = Scanner.scan(o).findings
+        XCTAssertEqual(findings.first?.tier, .review)
+        var request = CleanRequest()
+        request.paths = [path]
+        request.apply = true
+        request.allowReview = true
+        let results = Cleaner.clean(findings, request, options: o)
+        XCTAssertEqual(results.first?.outcome, "skipped")
+        XCTAssertEqual(results.first?.detail, "could not check running processes")
+        XCTAssertTrue(fm.fileExists(atPath: path))
+    }
+
+    func testRoomCommandQuotesLiteralArguments() {
+        XCTAssertEqual(Shell.quote("--path"), "--path")
+        XCTAssertEqual(Shell.quote("/tmp/a'b *"), "'/tmp/a'\\''b *'")
     }
 
     func testDeleteRefusedOutsideHomeAndTmp() throws {
@@ -607,8 +694,9 @@ final class DevDiskTests: XCTestCase {
         request.paths = [kept]
         request.allowReview = true
         request.apply = true
-        let removed = Cleaner.clean(findings, request, options: o).map(\.path)
-        XCTAssertFalse(removed.contains(kept), "an excluded path cannot be removed even when named")
+        let results = Cleaner.clean(findings, request, options: o)
+        XCTAssertEqual(results.first { $0.path == kept }?.outcome, "skipped",
+                       "an excluded path cannot be removed even when named")
         XCTAssertTrue(fm.fileExists(atPath: kept))
 
         // A finding that contains a protected path is protected too.

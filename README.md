@@ -32,6 +32,14 @@ devdisk clean --path /private/tmp/old-review-clone --allow-review --apply
 devdisk guide                  # conventions to paste into AGENTS.md / CLAUDE.md
 ```
 
+For a job with a known write size, use `devdisk status --need 4G`. It succeeds when
+current free space can cover the write and leave pressroom's configured floor (20 GiB by
+default). If your runner has a higher floor, pass it explicitly, for example `--floor 30G`.
+Pressure also considers the volume's total capacity, so the size check can pass while the
+pressure label is critical. For work with no size estimate, pause before heavy work at
+critical pressure. Exit 3 lists safe candidates and a cleanup command. Rerun the check
+after cleanup to measure the space actually freed.
+
 Sizes are measured with `getattrlistbulk` (one system call per directory instead of one per
 file) and remembered for an hour in `~/.local/state/devdisk/sizes.json`. A remembered size is
 reused only while the folder's own modification time is unchanged; `--no-cache` re-measures
@@ -105,14 +113,19 @@ since a job on a timer is rarely running at the moment of the scan.
 For anything that must survive between builds, list it in `~/.config/devdisk/exclude`, one path
 or glob per line (`#` for comments, `~` for home), or pass `--exclude`. Excluded findings show
 as `info` and cannot be removed, even when named with `--path`. A finding that contains an
-excluded path is protected too.
+excluded path is protected too. Owned claims do not override exclusions. `finish --apply`
+reports protected paths as kept and releases their claims.
 
 Temp folders that are git worktrees are removed with `git worktree remove`, so the repository's
 worktree list stays true and git refuses if there are uncommitted changes.
 
 ## Safety
 
-- `clean` re-scans and removes only findings from that scan. A `--path` that is not a finding is ignored.
+- `clean` re-scans and removes only eligible findings. Every explicitly named `--path`
+  gets an outcome, including a reason when it is skipped. The invoking command's own
+  arguments are excluded from the process-use check. The same applies to an immediate shell
+  wrapper running only that exact command. Working directories and other processes' arguments
+  still count. If devdisk cannot read the process list, it keeps the selected paths.
 - Direct deletes are refused outside the home and temp directories, and for symbolic links.
 - Worktrees and simulators are removed by `git` and `simctl`, which apply their own checks.
 - Every removal is appended to `~/Library/Logs/devdisk.log`.

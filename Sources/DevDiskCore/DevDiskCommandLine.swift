@@ -65,9 +65,14 @@ public enum DevDiskCommandLine {
             FileHandle.standardError.write(Data("devdisk: \(message)\n".utf8))
             return 2
         }
+        var scanArguments: [String] = []
         while !args.isEmpty {
             let flag = args.removeFirst()
-            func value() -> String? { args.isEmpty ? nil : args.removeFirst() }
+            var optionValue: String?
+            func value() -> String? {
+                optionValue = args.isEmpty ? nil : args.removeFirst()
+                return optionValue
+            }
             switch flag {
             case "--json": json = true
             case "--apply": request.apply = true
@@ -78,7 +83,8 @@ public enum DevDiskCommandLine {
                 categories.insert(category)
             case "--root":
                 guard let raw = value() else { return fail("--root needs a directory") }
-                roots.append(URL(fileURLWithPath: expandTilde(raw, home: options.home)).standardizedFileURL)
+                let root = URL(fileURLWithPath: expandTilde(raw, home: options.home)).standardizedFileURL.path
+                roots.append(URL(fileURLWithPath: Claims.resolve(root)))
             case "--path":
                 guard let raw = value() else { return fail("--path needs a path") }
                 request.paths.append(expandTilde(raw, home: options.home))
@@ -109,6 +115,13 @@ public enum DevDiskCommandLine {
                 top = count
             default: return fail("unknown option \(flag); run `devdisk help`")
             }
+            switch flag {
+            case "--root", "--min-size", "--older-than", "--tmp-older-than", "--exclude", "--no-cache", "--cache-ttl":
+                scanArguments.append(flag)
+                if let optionValue { scanArguments.append(optionValue) }
+            default:
+                break
+            }
         }
         if !roots.isEmpty { options.roots = roots }
         options.excludes = Protection.loadExcludes(home: options.home) + excludes
@@ -127,9 +140,10 @@ public enum DevDiskCommandLine {
                 if json { emit(status) } else { print(status.summary) }
                 return 0
             }
-            let plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status) {
+            var plan = RoomPlan.plan(need: need, floor: floor ?? RoomPlan.floor(home: options.home), volume: status) {
                 Scanner.scan(options)
             }
+            if !plan.command.isEmpty { plan.command.insert(contentsOf: scanArguments, at: 2) }
             if json { emit(plan) } else { printRoom(plan, status) }
             return plan.enough ? 0 : 3
         case "scan":
@@ -144,9 +158,13 @@ public enum DevDiskCommandLine {
             request.categories = categories
             // Paths can belong to any category, so only narrow the scan when none were named.
             if request.paths.isEmpty { options.categories = categories }
-            options.minBytes = min(options.minBytes, request.paths.isEmpty ? options.minBytes : 0)
+            if !request.paths.isEmpty { options.minBytes = 0 }
             let before = VolumeStatus.read()
-            let results = Cleaner.clean(Scanner.scan(options).findings, request, options: options)
+            let paths = Set(request.paths.map(Cleaner.pathKey))
+            let report = Scanner.scan(options) { finding in
+                categories.contains(finding.category) || paths.contains(Cleaner.pathKey(finding.path))
+            }
+            let results = Cleaner.clean(report.findings, request, options: options)
             if json { emit(results) } else { printClean(results, apply: request.apply, before: before) }
             if results.contains(where: { $0.outcome == "failed" }) { return 1 }
         default:
@@ -198,6 +216,9 @@ public enum DevDiskCommandLine {
         let room = plan.freeBytes - plan.floorBytes
         if plan.enough {
             print("Room for \(formatBytes(plan.needBytes)): \(formatBytes(room)) above the \(formatBytes(plan.floorBytes)) floor.")
+            if status.pressure == "critical" {
+                print("Volume pressure is critical. This check only covers the requested size and floor.")
+            }
             return
         }
         print("Not enough room for \(formatBytes(plan.needBytes)): \(formatBytes(max(0, room))) above the \(formatBytes(plan.floorBytes)) floor, short by \(formatBytes(plan.shortfallBytes)).")
@@ -210,7 +231,7 @@ public enum DevDiskCommandLine {
         for finding in plan.findings {
             print("  \(formatBytes(finding.bytes).padding(toLength: 7, withPad: " ", startingAt: 0)) \(finding.path)")
         }
-        print("Remove them with:\n  " + plan.command.map { $0.contains(" ") ? "'\($0)'" : $0 }.joined(separator: " "))
+        print("Recheck and remove them with:\n  " + plan.command.map(Shell.quote).joined(separator: " "))
     }
 
     private static func printClean(_ results: [CleanResult], apply: Bool, before: VolumeStatus) {
@@ -222,12 +243,15 @@ public enum DevDiskCommandLine {
             print("  \(pad(result.outcome, 12)) \(pad(formatBytes(result.bytes), 7)) \(result.path)")
             if result.outcome == "failed" || result.outcome == "skipped" { print("               \(result.detail)") }
         }
-        let bytes = results.filter { $0.outcome == (apply ? "removed" : "would-remove") }.reduce(Int64(0)) { $0 + $1.bytes }
+        let changed = results.filter { $0.outcome == (apply ? "removed" : "would-remove") }
+        let bytes = changed.reduce(Int64(0)) { $0 + $1.bytes }
         if apply {
             let after = VolumeStatus.read()
             print("\nRemoved \(formatBytes(bytes)). Free space: \(formatBytes(before.freeBytes)) -> \(formatBytes(after.freeBytes)) (APFS may take a moment to report it).")
+        } else if changed.isEmpty {
+            print("\nDry run: no findings eligible for removal.")
         } else {
-            print("\nDry run: would remove \(formatBytes(bytes)) in \(results.count) items. Re-run with --apply to remove.")
+            print("\nDry run: would remove \(formatBytes(bytes)) in \(changed.count) items. Re-run with --apply to remove.")
         }
     }
 }

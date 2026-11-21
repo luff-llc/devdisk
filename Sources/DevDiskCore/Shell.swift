@@ -6,6 +6,12 @@ struct ShellResult {
 }
 
 enum Shell {
+    static func quote(_ argument: String) -> String {
+        let unquoted = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
+        if !argument.isEmpty, argument.unicodeScalars.allSatisfy(unquoted.contains) { return argument }
+        return "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     /// Runs a tool and returns its stdout. Never throws: a missing tool yields status 127.
     @discardableResult
     /// A tool that outlives `timeout` seconds is terminated and reported with status -1.

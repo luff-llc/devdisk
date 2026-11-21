@@ -43,7 +43,9 @@ public struct RoomPlan: Codable, Sendable {
             plan.findingsBytes += finding.bytes
         }
         plan.coverable = plan.findingsBytes >= shortfall
-        plan.command = ["devdisk", "clean"] + plan.findings.flatMap { ["--path", $0.path] } + ["--apply"]
+        if !plan.findings.isEmpty {
+            plan.command = ["devdisk", "clean"] + plan.findings.flatMap { ["--path", $0.path] } + ["--apply"]
+        }
         return plan
     }
 }
