@@ -17,10 +17,30 @@ public struct Activity: Sendable {
     }
 
     static func current(home: URL) -> Activity {
-        let commands = Shell.run("/bin/ps", ["-axo", "command="], timeout: 30).output
-            .split(separator: "\n").map(String.init)
+        let listing = Shell.run("/bin/ps", ["-axo", "pid=,ppid=,command="], timeout: 30).output
+        let commands = othersCommands(psOutput: listing, pid: getpid())
         return Activity(commands: commands, workingDirectories: Files.activeDirectories(),
                         scheduled: scheduledPaths(home: home))
+    }
+
+    /// Command lines from `ps -axo pid=,ppid=,command=`, leaving out this process and the
+    /// shells that launched it. `devdisk clean --path X` names X on its own command line, and
+    /// so does the `sh -c "devdisk clean --path X"` around it; neither is a use of X.
+    static func othersCommands(psOutput: String, pid: Int32) -> [String] {
+        var rows: [Int32: (parent: Int32, command: String)] = [:]
+        for line in psOutput.split(separator: "\n") {
+            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard parts.count == 3, let id = Int32(parts[0]), let parent = Int32(parts[1]) else { continue }
+            rows[id] = (parent, String(parts[2]))
+        }
+        var own: Set<Int32> = [pid]
+        var cursor = rows[pid]?.parent
+        // Only ancestors that carry this invocation; an editor or agent further up is a real process.
+        while let id = cursor, let row = rows[id], !own.contains(id), row.command.contains("devdisk") {
+            own.insert(id)
+            cursor = row.parent
+        }
+        return rows.filter { !own.contains($0.key) }.map(\.value.command)
     }
 
     /// Every absolute path that appears in a LaunchAgent's program, arguments or working directory.

@@ -691,6 +691,19 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(findings.first { $0.path == current }?.tier, .info)
     }
 
+    func testOwnInvocationIsNotAUseOfThePathsItNames() {
+        let ps = """
+          100     1 /Applications/Claude.app/Contents/MacOS/Claude --project /tmp/work/site
+          200   100 /bin/zsh -c devdisk clean --path /tmp/work/site --apply
+          300   200 devdisk clean --path /tmp/work/site --apply
+          400     1 node /tmp/work/site/server.js
+        """
+        let commands = Activity.othersCommands(psOutput: ps, pid: 300)
+        XCTAssertEqual(commands.count, 2, "this process and the shell that carries its command are left out")
+        XCTAssertTrue(commands.contains { $0.hasPrefix("node ") }, "another process naming the path still protects it")
+        XCTAssertTrue(commands.contains { $0.contains("Claude") }, "an ancestor that is not this invocation still counts")
+    }
+
     func testFreshCachesNeedReview() throws {
         let o = try options([.caches])
         let registry = try make("home/.cargo/registry/cache/index.crates.io", daysOld: 2)
