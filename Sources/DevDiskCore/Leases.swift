@@ -14,14 +14,30 @@ public struct Lease: Codable, Equatable, Sendable {
     /// For claims: the part of the session that made it (`--scope`), so a subagent that
     /// shares its parent's session id finishes only its own.
     public var scope: String?
+    /// For simulators: this lease's own id, so one owner can hold several and give up one.
+    public var lease: String?
+    /// For simulators: when devdisk last saw the simulator in use (an app or a test running in
+    /// it, or a tool on the Mac naming it), or the owner renewed. Idle release counts from here.
+    public var lastActiveAt: Date?
 
-    public init(owner: String, kind: String, id: String, createdAt: Date, expiresAt: Date, scope: String? = nil) {
+    public init(owner: String, kind: String, id: String, createdAt: Date, expiresAt: Date, scope: String? = nil,
+                lease: String? = nil, lastActiveAt: Date? = nil) {
         self.owner = owner
         self.kind = kind
         self.id = id
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.scope = scope
+        self.lease = lease
+        self.lastActiveAt = lastActiveAt
+    }
+
+    /// The id `release --lease` and `renew --lease` take. A simulator lease written before
+    /// leases had their own id answers to its UDID.
+    public var leaseID: String { lease ?? id }
+
+    public static func newSimulatorID() -> String {
+        "sim-" + UUID().uuidString.prefix(8).lowercased()
     }
 }
 

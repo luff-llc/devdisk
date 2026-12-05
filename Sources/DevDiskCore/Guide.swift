@@ -34,11 +34,15 @@ enum Guide {
     Simulators (each booted one runs hundreds of processes and tens of GB of memory):
     - Never run `xcrun simctl create` or boot a simulator directly. Get one with
       `devdisk sim acquire --owner <your session or task id> --device-type "iPhone 18 Pro" --boot`,
-      which prints a UDID from a shared pool and records you as its owner.
-    - Exit code 3 means no capacity. The message names the owners holding simulators: wait, or
+      which prints a UDID from a shared pool. Each acquire is a lease of its own, even under one
+      owner, so two runs never share a simulator.
+    - Exit code 3 means no capacity. The message names the leases holding simulators: wait, or
       ask that session to release. Do not work around it by creating your own.
-    - Run `devdisk sim release --owner <id>` as soon as the simulator work is done, and
-      `devdisk sim renew --owner <id>` if a task runs past the 4 hour lease.
+    - Release exactly what you acquired as soon as the simulator work is done, in a trap so it
+      runs on failure too: `devdisk sim release --udid "$UDID"` (or `--lease <id>`). `--owner`
+      refuses while the owner holds several, so one run cannot end another's.
+    - A lease lasts 1 hour and is released early after 20 minutes with nothing running in the
+      simulator. Run `devdisk sim renew --lease <id>` (or `--owner <id>`) through a long pause.
     - Add `--erase` on release if you installed test data the next owner should not see.
 
     When the task is done:
@@ -48,7 +52,7 @@ enum Guide {
       merged or pushed (others are kept and listed). You know they are finished; no later tool can
       know that as cheaply. A SessionEnd hook may also run it for you. Whatever it removes, its
       builds are then pruned from pressroom's lanes.
-    - Release what you hold: `devdisk sim release --owner <id>`, `pressroom lease release <id>`.
+    - Release what you hold: `devdisk sim release --owner <id> --all`, `pressroom lease release <id>`.
     - Keep evidence small: keep logs, screenshots and reports, not the build tree that produced them.
 
     Builds that stay small:
