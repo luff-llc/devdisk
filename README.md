@@ -81,20 +81,34 @@ machine. `devdisk sim` replaces "create a new simulator per task" with a small s
 
 ```sh
 devdisk sim status
-devdisk sim acquire --owner "$SESSION_ID" --device-type "iPhone 18 Pro" --boot   # prints a UDID
-devdisk sim renew   --owner "$SESSION_ID"
-devdisk sim release --owner "$SESSION_ID" [--erase]
+UDID=$(devdisk sim acquire --owner "$SESSION_ID" --device-type "iPhone 18 Pro" --boot)  # lease id on stderr
+trap 'devdisk sim release --udid "$UDID"' EXIT
+devdisk sim renew   --lease sim-1a2b3c4d          # or --owner "$SESSION_ID" for all of yours
+devdisk sim release --lease sim-1a2b3c4d [--erase] # or --udid, or --owner [--all]
 devdisk sim reap            # dry run; add --apply
 ```
 
 - `acquire` only hands out devices it created (named `devdisk-*`), so personal simulators and
   their data are never given to an agent. It creates a new one only below `--pool-max` (3).
-- `--boot` is refused when `--max-booted` simulators are already up (default RAM / 32 GB) or
-  less than 20% of memory is available.
-- Exit code 3 means no capacity. The output (and `--json`) lists the owners holding simulators
+- Every acquire is a lease of its own, with its own id (`sim-…`, printed on standard error and in
+  `--json`). An owner that already holds a simulator gets a different one, so two runs under one
+  owner never share a device and one's `release --erase` cannot end the other's run.
+- `release --lease` and `release --udid` end exactly one lease. `release --owner` ends the owner's
+  only lease and refuses when it holds several, unless `--all` is given. A simulator another lease
+  still holds is never shut down or erased.
+- `--boot` is refused when `--max-booted` simulators are already up (default RAM / 32 GB, or
+  `$DEVDISK_MAX_BOOTED`) or less than 20% of memory is available.
+- Exit code 3 means no capacity. The output (and `--json`) lists the leases holding simulators
   and any booted without a lease, so a coordinator can ask the holder to release.
-- Leases expire after `--ttl` (4h) and live in `~/.local/state/devdisk/leases.json`.
-- `reap` shuts down unleased simulators booted longer than `--idle` (2h; data is kept) and
+- Leases last `--ttl`, or `$DEVDISK_SIM_TTL`, default 1h; `renew` extends one (`--lease`) or all of
+  an owner's (`--owner`). They live in `~/.local/state/devdisk/leases.json`.
+- A lease whose simulator shows no use for `$DEVDISK_SIM_IDLE` (default 20m) is released by `reap`,
+  and by `acquire` when the pool or the boot limit is full. Use means an app installed into the
+  simulator (a test runner included) is running in it, or `xcodebuild`, `xctest` or `simctl` on the
+  Mac names its UDID. devdisk sees use only when it runs (`status`, `acquire`, `reap`, `renew`), so a
+  short check between two runs can go unseen; renew a lease you mean to keep through a pause.
+  The released simulator stays booted and free, so the next acquire gets it warm.
+- `reap` also shuts down unleased simulators booted longer than `--idle` (2h; data is kept) and
   deletes unbootable ones and temporary ones (name contains `temp`/`tmp`) unused for `--temp-age` (1d).
 
 ## Protecting work in progress

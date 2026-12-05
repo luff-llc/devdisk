@@ -31,16 +31,22 @@ public struct SimLimits: Sendable {
     public var minFreePercent = 20
     /// Pooled devices kept per device type and runtime.
     public var poolMax = 3
-    public var leaseTTL: TimeInterval = 4 * 3600
+    /// How long a lease lasts unless renewed (`$DEVDISK_SIM_TTL`, default 1h).
+    public var leaseTTL: TimeInterval
+    /// A lease whose simulator shows no use for this long is released early (`$DEVDISK_SIM_IDLE`, default 20m).
+    public var leaseIdle: TimeInterval
     /// Unleased booted simulators are shut down after this long.
     public var idle: TimeInterval = 2 * 3600
     /// Shut-down temporary simulators are deleted after this long unused.
     public var tempAge: TimeInterval = 24 * 3600
     public var tempPattern = "(?i)(^|[-_ ])(te?mp)([-_ ]|$)"
 
-    public init(memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) {
-        let env = ProcessInfo.processInfo.environment["DEVDISK_MAX_BOOTED"].flatMap(Int.init)
-        maxBooted = env ?? max(1, Int(memoryBytes >> 30) / 32)
+    public init(memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+                environment: [String: String] = ProcessInfo.processInfo.environment) {
+        maxBooted = environment["DEVDISK_MAX_BOOTED"].flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil }
+            ?? max(1, Int(memoryBytes >> 30) / 32)
+        leaseTTL = environment["DEVDISK_SIM_TTL"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 3600
+        leaseIdle = environment["DEVDISK_SIM_IDLE"].flatMap(parseDuration).flatMap { $0 > 0 ? $0 : nil } ?? 20 * 60
     }
 }
 
@@ -60,8 +66,6 @@ public enum SimPlanner {
     public static let poolPrefix = "devdisk-"
 
     public enum Pick: Equatable {
-        /// The owner already holds this device.
-        case held(SimDevice)
         case reuse(SimDevice)
         case create(name: String)
         /// The pool is at its cap and every device is leased.
@@ -76,9 +80,8 @@ public enum SimPlanner {
                             runtime: String, limits: SimLimits, now: Date) -> Pick {
         let live = active(leases, now: now)
         let pool = devices.filter { $0.isPooled && $0.isAvailable && $0.deviceType == deviceType && $0.runtime == runtime }
-        if let mine = pool.first(where: { d in live.contains { $0.owner == owner && $0.id == d.udid } }) {
-            return .held(mine)
-        }
+        // Every acquire is a lease of its own: an owner that already holds a device gets another one,
+        // so two runs under one owner never share a simulator (and one's release cannot end the other's).
         let free = pool.filter { d in !live.contains { $0.id == d.udid } }
         // A booted free device is already warm; prefer it over booting another.
         if let device = free.first(where: \.isBooted) ?? free.first { return .reuse(device) }
@@ -125,6 +128,67 @@ public enum SimPlanner {
             guard unused >= limits.tempAge else { return nil }
             return action("delete", device.lastUsedAt == nil ? "temporary simulator that was never booted"
                                                              : "temporary simulator unused for \(formatDuration(unused))")
+        }
+    }
+
+    /// Simulators in use right now: an app that is not part of the runtime (anything installed
+    /// into the device, which includes a test runner) is running inside it, or a tool on the Mac
+    /// (`xcodebuild`, `xctest`, `xcrun`/`simctl`) names its UDID on the command line.
+    /// Input is the output of `ps -axo pid=,ppid=,rss=,etime=,command=`.
+    public static func activity(psOutput: String) -> Set<String> {
+        var parent: [Int: Int] = [:]
+        var commands: [Int: Substring] = [:]
+        var roots: [Int: String] = [:]
+        for line in psOutput.split(separator: "\n") {
+            let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
+            guard parts.count == 5, let pid = Int(parts[0]), let ppid = Int(parts[1]) else { continue }
+            parent[pid] = ppid
+            commands[pid] = parts[4]
+            if parts[4].hasPrefix("launchd_sim "), let range = parts[4].range(of: "/Devices/") {
+                roots[pid] = String(parts[4][range.upperBound...].prefix(36))
+            }
+        }
+        func simulator(of pid: Int) -> String? {
+            var current = pid
+            var steps = 0
+            while let up = parent[current], steps < 64 {
+                if let udid = roots[current] { return udid }
+                current = up
+                steps += 1
+            }
+            return roots[current]
+        }
+        let tools: Set<String> = ["xcodebuild", "xctest", "xcrun", "simctl"]
+        var active: Set<String> = []
+        for (pid, command) in commands where roots[pid] == nil {
+            if let udid = simulator(of: pid) {
+                if command.contains("/data/Containers/Bundle/Application/") || command.contains("XCTRunner")
+                    || command.contains(".xctest") {
+                    active.insert(udid)
+                }
+            } else {
+                let tool = command.split(separator: " ").first.map { String($0.split(separator: "/").last ?? "") } ?? ""
+                guard tools.contains(tool) else { continue }
+                for udid in Set(roots.values) where command.contains(udid) { active.insert(udid) }
+            }
+        }
+        return active
+    }
+
+    /// Marks the live simulator leases whose device is in use now.
+    public static func observe(_ leases: inout [Lease], inUse: Set<String>, now: Date) {
+        for i in leases.indices where leases[i].kind == "simulator" && leases[i].expiresAt > now && inUse.contains(leases[i].id) {
+            leases[i].lastActiveAt = now
+        }
+    }
+
+    /// Live simulator leases whose device is not in use now and has not been seen in use (or
+    /// renewed) for `limits.leaseIdle`. devdisk only sees use when it runs, so a short check
+    /// between two devdisk runs can be missed; a long one is always caught while it runs.
+    public static func idleLeases(_ leases: [Lease], inUse: Set<String>, limits: SimLimits, now: Date) -> [Lease] {
+        active(leases, now: now).filter { lease in
+            !inUse.contains(lease.id)
+                && now.timeIntervalSince(max(lease.createdAt, lease.lastActiveAt ?? lease.createdAt)) >= limits.leaseIdle
         }
     }
 
@@ -193,8 +257,16 @@ enum SimHost {
         }.sorted { ($0.isBooted ? 0 : 1, $0.name) < ($1.isBooted ? 0 : 1, $1.name) }
     }
 
+    static func processes() -> String {
+        Shell.run("/bin/ps", ["-axo", "pid=,ppid=,rss=,etime=,command="]).output
+    }
+
     static func usage() -> [String: SimUsage] {
-        SimPlanner.usage(psOutput: Shell.run("/bin/ps", ["-axo", "pid=,ppid=,rss=,etime=,command="]).output)
+        SimPlanner.usage(psOutput: processes())
+    }
+
+    static func activity() -> Set<String> {
+        SimPlanner.activity(psOutput: processes())
     }
 
     /// Percent of memory the kernel considers available, the figure Activity Monitor's pressure graph follows.

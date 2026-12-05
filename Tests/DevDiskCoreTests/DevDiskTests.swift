@@ -176,7 +176,8 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(pick([mine], []), .create(name: "devdisk-iPhone-18-Pro-1"), "devices devdisk did not create are never handed out")
         XCTAssertEqual(pick([mine, one, two], []), .reuse(two), "a warm device is preferred")
         XCTAssertEqual(pick([one, two], [lease("other", "U2")]), .reuse(one))
-        XCTAssertEqual(pick([one, two], [lease("me", "U1")]), .held(one), "acquire is idempotent per owner")
+        XCTAssertEqual(pick([one, two], [lease("me", "U1")]), .reuse(two),
+                       "an owner that already holds a device gets another one, never the same")
         if case .full(let holders) = pick([one, two], [lease("a", "U1"), lease("b", "U2")]) {
             XCTAssertEqual(holders.map(\.owner), ["a", "b"])
         } else {
@@ -228,6 +229,85 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(sim?.processes, 3)
         XCTAssertEqual(sim?.residentBytes, 4096 * 1024)
         XCTAssertEqual(sim?.bootedSeconds, 711_366)
+    }
+
+    func testLeaseLengthsComeFromTheEnvironment() {
+        let plain = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        XCTAssertEqual(plain.leaseTTL, 3600, "a lease lasts an hour by default")
+        XCTAssertEqual(plain.leaseIdle, 1200)
+        let set = SimLimits(memoryBytes: 64 << 30,
+                            environment: ["DEVDISK_SIM_TTL": "45m", "DEVDISK_SIM_IDLE": "10m", "DEVDISK_MAX_BOOTED": "5"])
+        XCTAssertEqual(set.leaseTTL, 2700)
+        XCTAssertEqual(set.leaseIdle, 600)
+        XCTAssertEqual(set.maxBooted, 5)
+        let junk = SimLimits(memoryBytes: 64 << 30, environment: ["DEVDISK_SIM_TTL": "soon", "DEVDISK_MAX_BOOTED": "0"])
+        XCTAssertEqual(junk.leaseTTL, 3600, "an unreadable value falls back to the default")
+        XCTAssertEqual(junk.maxBooted, 2)
+    }
+
+    func testActivitySeesTestsAppsAndToolsButNotTheRuntime() {
+        let busy = "093C6346-A281-4C2E-8D6F-A6E10BDEB4CE", runner = "11111111-2222-3333-4444-555555555555"
+        let named = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", quiet = "99999999-8888-7777-6666-555555555555"
+        let ps = """
+            1     0   100 30-00:00:00 /sbin/launchd
+          200     1  2048    01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(busy)/data/var/run/launchd_bootstrap.plist
+          201   200  1024    01:00:00 /Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/System/Library/CoreServices/SpringBoard.app/SpringBoard
+          202   200  1024       05:00 /Users/x/Library/Developer/CoreSimulator/Devices/\(busy)/data/Containers/Bundle/Application/F00/Taupe.app/Taupe --uitesting
+          300     1  2048    01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(runner)/data/var/run/launchd_bootstrap.plist
+          301   300  1024       02:00 /Users/x/Library/Developer/CoreSimulator/Devices/\(runner)/data/Library/Something/TaupeUITests-Runner XCTRunner
+          400     1  2048    01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(named)/data/var/run/launchd_bootstrap.plist
+          401   400  1024    01:00:00 /Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/Applications/MobileCal.app/MobileCal
+          500     1  2048    01:00:00 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(quiet)/data/var/run/launchd_bootstrap.plist
+          501   500  1024    01:00:00 /Library/Developer/CoreSimulator/Volumes/iOS/RuntimeRoot/Applications/Spotlight.app/Spotlight
+          600     1  4096    00:03:00 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -destination id=\(named)
+          601     1  4096    00:03:00 /opt/homebrew/bin/devdisk sim release --udid \(quiet)
+          602     1  4096    00:03:00 /bin/zsh -c echo \(quiet)
+        """
+        XCTAssertEqual(SimPlanner.activity(psOutput: ps), [busy, runner, named],
+                       "stock apps, devdisk itself and a shell that merely mentions a UDID are not use")
+    }
+
+    func testIdleLeasesCountFromLastUse() {
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        limits.leaseIdle = 1200
+        let now = Date()
+        func sim(_ id: String, age: Double, lastActive: Double? = nil) -> Lease {
+            Lease(owner: "o", kind: "simulator", id: id, createdAt: now.addingTimeInterval(-age), expiresAt: now.addingTimeInterval(3600),
+                  lease: "sim-\(id)", lastActiveAt: lastActive.map { now.addingTimeInterval(-$0) })
+        }
+        var leases = [sim("OLD", age: 1800), sim("NEW", age: 300), sim("USED", age: 1800, lastActive: 300),
+                      sim("BUSY", age: 1800), sim("SEEN", age: 1800)]
+        XCTAssertEqual(SimPlanner.idleLeases(leases, inUse: ["BUSY"], limits: limits, now: now).map(\.id), ["OLD", "SEEN"])
+        SimPlanner.observe(&leases, inUse: ["SEEN"], now: now)
+        XCTAssertEqual(SimPlanner.idleLeases(leases, inUse: [], limits: limits, now: now).map(\.id), ["OLD", "BUSY"],
+                       "a lease seen in use counts its idle time from that moment")
+        let older = Lease(owner: "o", kind: "simulator", id: "UDID-1", createdAt: now, expiresAt: now.addingTimeInterval(60))
+        XCTAssertEqual(older.leaseID, "UDID-1", "a lease written before lease ids answers to its UDID")
+    }
+
+    func testReleaseByLeaseLeavesTheOwnersOtherLease() throws {
+        let store = LeaseStore(url: base.appendingPathComponent("state/leases.json"))
+        let now = Date()
+        store.mutate { leases in
+            leases.append(Lease(owner: "fawn", kind: "simulator", id: "U1", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-a"))
+            leases.append(Lease(owner: "fawn", kind: "simulator", id: "U2", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-b"))
+            leases.append(Lease(owner: "fawn", kind: "claim:worktree", id: "/tmp/x", createdAt: now, expiresAt: now.addingTimeInterval(3600)))
+        }
+        XCTAssertEqual(SimCommand.run(["release", "--owner", "fawn", "--keep-booted"], store: store), 2,
+                       "an owner-wide release refuses while the owner holds several simulators")
+        XCTAssertEqual(store.read().count, 3)
+        XCTAssertEqual(SimCommand.run(["renew", "--lease", "sim-b", "--ttl", "2h"], store: store), 0)
+        let renewed = try XCTUnwrap(store.read().first { $0.lease == "sim-b" })
+        XCTAssertGreaterThan(renewed.expiresAt, now.addingTimeInterval(7000))
+        XCTAssertNotNil(renewed.lastActiveAt, "renewing counts as use")
+        let other = try XCTUnwrap(store.read().first { $0.lease == "sim-a" })
+        XCTAssertEqual(other.expiresAt.timeIntervalSince(now), 3600, accuracy: 1, "renew --lease touches one lease")
+        XCTAssertNil(other.lastActiveAt)
+        XCTAssertEqual(SimCommand.run(["release", "--lease", "sim-a", "--keep-booted"], store: store), 0)
+        XCTAssertEqual(store.read().compactMap(\.lease), ["sim-b"])
+        XCTAssertEqual(SimCommand.run(["release", "--owner", "fawn", "--keep-booted"], store: store), 0, "one lease left: --owner ends it")
+        XCTAssertEqual(store.read().map(\.kind), ["claim:worktree"], "claims are not simulator leases")
+        XCTAssertEqual(SimCommand.run(["renew", "--lease", "sim-a"], store: store), 1, "renewing an ended lease fails")
     }
 
     func testLeaseStoreRoundTrip() throws {
