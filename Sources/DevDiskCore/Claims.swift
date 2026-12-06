@@ -114,6 +114,7 @@ public enum Claims {
             let mine = live(store).filter { selection.takes($0, owner: owner) }
             let activity = o.activity ?? Activity.current(home: o.home)
             let index = Protection.InUseIndex(activity)
+            let pins = o.pins ?? Pins.load(o)
             // Innermost first, with current leases checked separately for each path.
             return mine.sorted { $0.paths[0].count > $1.paths[0].count }.compactMap { claim in
                 guard let kind = claimKind(of: claim) else { return nil }
@@ -127,6 +128,12 @@ public enum Claims {
                     catch { return result("failed", error.localizedDescription) }
                 }
                 guard FileManager.default.fileExists(atPath: path) else { return result("gone", "already removed") }
+                // An app builds against it: the claim ends, the folder stays.
+                if let by = pins.pinnedBy(path) {
+                    guard apply else { return result("kept", "pinned by \(by); the claim would end") }
+                    do { try store.release(claim.id); return result("kept", "pinned by \(by); the claim ended") }
+                    catch { return result("failed", error.localizedDescription) }
+                }
                 let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
                 if let why = Cleaner.refusal(finding, o) { return result("kept", why) }
                 if let pattern = Protection.exclusion(for: path, o) {
