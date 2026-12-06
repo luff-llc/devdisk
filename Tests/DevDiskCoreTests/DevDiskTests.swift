@@ -278,11 +278,60 @@ final class DevDiskTests: XCTestCase {
         var leases = [sim("OLD", age: 1800), sim("NEW", age: 300), sim("USED", age: 1800, lastActive: 300),
                       sim("BUSY", age: 1800), sim("SEEN", age: 1800)]
         XCTAssertEqual(SimPlanner.idleLeases(leases, inUse: ["BUSY"], limits: limits, now: now).map(\.id), ["OLD", "SEEN"])
-        SimPlanner.observe(&leases, inUse: ["SEEN"], now: now)
+        SimPlanner.observe(&leases, inUse: ["SEEN"], ttl: 3600, now: now)
         XCTAssertEqual(SimPlanner.idleLeases(leases, inUse: [], limits: limits, now: now).map(\.id), ["OLD", "BUSY"],
                        "a lease seen in use counts its idle time from that moment")
         let older = Lease(owner: "o", kind: .simulator, id: "UDID-1", createdAt: now, expiresAt: now.addingTimeInterval(60))
         XCTAssertEqual(older.leaseID, "UDID-1", "a lease written before lease ids answers to its UDID")
+    }
+
+    func testADeviceInUseIsNeverHandedToAnotherRun() {
+        // A test queue leased U1 an hour ago; its UI tests are still running when its lease ends.
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        let now = Date()
+        let one = device("devdisk-iPhone-18-Pro-1", "U1", state: "Booted")
+        let two = device("devdisk-iPhone-18-Pro-2", "U2")
+        let xcodebuild = "1 1 100 01:00:00 launchd_sim /Users/me/Library/Developer/CoreSimulator/Devices/U1-000000000000000000000000000000000/data/var/run/launchd_bootstrap.plist\n"
+            + "2 99 100 59:00 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -destination id=U1-000000000000000000000000000000000\n"
+        let udid = "U1-000000000000000000000000000000000"
+        let inUse = SimPlanner.activity(psOutput: xcodebuild)
+        XCTAssertEqual(inUse, [udid])
+        var leases = [Lease(owner: "taupe-queue", kind: .simulator, id: udid, createdAt: now.addingTimeInterval(-3700),
+                            expiresAt: now.addingTimeInterval(-100), lease: "sim-q")]
+        SimPlanner.observe(&leases, inUse: inUse, ttl: limits.leaseTTL, now: now)
+        leases.removeAll { $0.expiresAt <= now }
+        XCTAssertEqual(leases.map(\.leaseID), ["sim-q"], "a lease past its end is renewed while its device is in use")
+        XCTAssertTrue(SimPlanner.idleLeases(leases, inUse: inUse, limits: limits, now: now).isEmpty)
+
+        // Even with no lease left at all, the device something is using stays out of the pool.
+        let busy = SimDevice(udid: udid, name: one.name, state: "Booted", runtime: one.runtime, deviceType: one.deviceType,
+                             isAvailable: true, dataBytes: 0, lastUsedAt: nil)
+        XCTAssertEqual(SimPlanner.pick(devices: [busy, two], leases: [], owner: "tawny-r4", deviceType: "T.iPhone-18-Pro",
+                                       runtime: "R.iOS-27-0", limits: limits, now: now, inUse: inUse), .reuse(two))
+        let usage = [udid: SimUsage(residentBytes: 1, processes: 1, bootedSeconds: 700_000)]
+        XCTAssertTrue(SimPlanner.reap(devices: [busy], usage: usage, leases: [], limits: limits, now: now, inUse: inUse).isEmpty,
+                      "a device in use is never shut down")
+    }
+
+    func testWaitersForASimulatorAreServedInOrder() throws {
+        let queue = SimQueue(url: base.appendingPathComponent("state/sim-queue.json"))
+        let line = "T.iPhone-18-Pro R.iOS-27-0"
+        let first = queue.join(line: line, owner: "tawny")
+        let second = queue.join(line: line, owner: "fawn")
+        let other = queue.join(line: "T.iPad R.iOS-27-0", owner: "sepia")
+        XCTAssertEqual(queue.ahead(of: first), [])
+        XCTAssertEqual(queue.ahead(of: second).map(\.owner), ["tawny"])
+        XCTAssertEqual(queue.ahead(of: other), [], "each device type and runtime has its own line")
+        XCTAssertEqual(queue.ahead(of: nil, line: line).map(\.owner), ["tawny", "fawn"], "a caller without --wait sees the line")
+        // A waiter whose process ended leaves the line by itself.
+        let gone = Process()
+        gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try gone.run()
+        gone.waitUntilExit()
+        let ghost = queue.join(line: line, owner: "ghost", pid: gone.processIdentifier)
+        queue.leave(first)
+        XCTAssertEqual(queue.ahead(of: second), [])
+        XCTAssertFalse(queue.ahead(of: nil, line: line).contains(ghost))
     }
 
     func testReleaseByLeaseLeavesTheOwnersOtherLease() throws {
