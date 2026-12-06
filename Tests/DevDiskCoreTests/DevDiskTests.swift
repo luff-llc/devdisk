@@ -1029,12 +1029,30 @@ final class DevDiskTests: XCTestCase {
         checkout = "~/projects/colophon-wt/fawn-39a42a48"
 
         [colophon.apple]
+        xcframework = "sdk/apple/ColophonFFI.xcframework"
         link = "packages/ColophonSDK"
+
+        [reader.apple]
+        xcframework = "build/reader-apple/ReaderFFI.xcframework"
+        build = "scripts/build-apple.sh in the checkout"
         """.write(toFile: app + "/pins.toml", atomically: true, encoding: .utf8)
+        let framework = try make("home/projects/colophon-wt/fawn-39a42a48/sdk/apple/ColophonFFI.xcframework")
+        let reader = try make("home/projects/fawn/build/reader-apple/ReaderFFI.xcframework")
+        let otherBuild = try make("home/projects/fawn/build/dd")
+        let target = try make("home/projects/colophon-wt/fawn-39a42a48/target")
         let pins = Pins.load(o, environment: ["SUITE_JOIN_CHECKOUT": base.appendingPathComponent("elsewhere").path])
-        XCTAssertEqual(pins.pinnedBy(pinned + "/sdk"), "fawn/pins.toml", "under a pinned checkout")
+        XCTAssertEqual(pins.pinnedBy(pinned), "fawn/pins.toml", "a pinned checkout is never removed whole")
+        XCTAssertEqual(pins.pinnedBy(base.appendingPathComponent("home/projects/colophon-wt").path), "fawn/pins.toml",
+                       "nor is a folder holding one")
+        XCTAssertEqual(pins.pinnedBy(framework + "/Info.plist"), "fawn/pins.toml", "a pinned artifact and what is in it")
+        XCTAssertEqual(pins.pinnedBy(reader), "fawn/pins.toml", "relative to the repository itself")
+        XCTAssertEqual(pins.pinnedBy(app + "/build"), "fawn/pins.toml", "a folder holding a pinned artifact")
+        XCTAssertNil(pins.pinnedBy(app), "a repository is not kept by what its own pins name inside it")
         XCTAssertEqual(pins.pinnedBy(linked), "fawn/pins.toml", "holds what a link points at")
-        XCTAssertEqual(pins.pinnedBy(base.appendingPathComponent("elsewhere/x").path), "$SUITE_JOIN_CHECKOUT")
+        XCTAssertEqual(pins.pinnedBy(base.appendingPathComponent("elsewhere").path), "$SUITE_JOIN_CHECKOUT")
+        XCTAssertNil(pins.pinnedBy(target), "rebuildable output inside a checkout is not pinned")
+        XCTAssertNil(pins.pinnedBy(otherBuild))
+        XCTAssertEqual(pins.insideCheckout(target), "fawn/pins.toml")
         XCTAssertNil(pins.pinnedBy(loose))
 
         // A session claimed all three; at its end the pinned two stay, unclaimed.
@@ -1055,6 +1073,14 @@ final class DevDiskTests: XCTestCase {
                                      o, activity: Activity())
         XCTAssertEqual(found.first?.tier, .info)
         XCTAssertEqual(found.first?.reason, "kept: pinned by fawn/pins.toml")
+        // Output inside a pinned checkout goes by the normal rules, once idle for 14 days.
+        let output = { (age: Int) in
+            Protection.apply([Finding(category: .artifacts, path: target, ageDays: age, tier: .safe, reason: "", action: .delete)],
+                             o, activity: Activity()).first
+        }
+        XCTAssertEqual(output(9)?.tier, .review)
+        XCTAssertEqual(output(9)?.reason, "inside a checkout fawn/pins.toml pins; used within 14 days")
+        XCTAssertEqual(output(20)?.tier, .safe)
     }
 
     func testWhereOpensLargeFoldersAndHiddenCollapses() throws {
