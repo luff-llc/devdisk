@@ -966,6 +966,53 @@ final class DevDiskTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: wt))
     }
 
+    func testNestedClaimsFromTwoOwnersDoNotHoldEachOtherUp() throws {
+        var o = try options([.tmp])
+        o.activity = Activity()
+        let store = try claimStore(o)
+        let repo = base.appendingPathComponent("home/projects/tawny").path
+        try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        git("init", "-q", "-b", "main", in: repo)
+        try "build/\n.build/\n".write(toFile: repo + "/.gitignore", atomically: true, encoding: .utf8)
+        git("add", ".gitignore", in: repo)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init", in: repo)
+        let wt = base.appendingPathComponent("tmp/r5-codex").path
+        git("worktree", "add", "-q", "--detach", wt, in: repo)
+        let scratch = wt + "/build/reader-apple.qfLw4oCe"
+        let packageBuild = wt + "/packages/TawnyKit/.build"
+        for dir in [scratch, packageBuild] {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try "x".write(toFile: dir + "/out.o", atomically: true, encoding: .utf8)
+        }
+        // One owner claims the worktree; another claims scratch folders inside it.
+        _ = try Claims.claim([wt], kind: .worktree, holder: "devdisk:tawny-r5", ttl: 3600, store: store)
+        _ = try Claims.claim([scratch], kind: .scratch, holder: "devdisk:codex:tawny-round5", ttl: 3600, store: store)
+        _ = try Claims.claim([packageBuild], kind: .build, holder: "devdisk:codex:tawny-round5", ttl: 3600, store: store)
+
+        // The inner claims are in use (changed just now): the worktree waits for them.
+        let waiting = try Claims.finish(owner: "tawny-r5", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(waiting.map(\.outcome), ["kept"])
+        XCTAssertTrue(waiting[0].detail.contains("still uses a claim inside it"), waiting[0].detail)
+
+        // The inner owner finishes its own claims; the outer claim does not stop it.
+        let inner = try Claims.finish(owner: "codex:tawny-round5", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(inner.map(\.outcome), ["removed", "removed"], inner.map(\.detail).joined(separator: "; "))
+        XCTAssertFalse(fm.fileExists(atPath: scratch) || fm.fileExists(atPath: packageBuild))
+
+        // An inner claim nobody uses any more (nothing changed for two hours, no process in
+        // it) does not hold the worktree: the outer finish removes the whole tree.
+        try fm.createDirectory(atPath: scratch, withIntermediateDirectories: true)
+        try "x".write(toFile: scratch + "/out.o", atomically: true, encoding: .utf8)
+        _ = try Claims.claim([scratch], kind: .scratch, holder: "devdisk:codex:tawny-round5", ttl: 3600, store: store)
+        let stale = Date().addingTimeInterval(-7200)
+        for path in [scratch, scratch + "/out.o"] {
+            try fm.setAttributes([.modificationDate: stale], ofItemAtPath: path)
+        }
+        let outer = try Claims.finish(owner: "tawny-r5", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(outer.map(\.outcome), ["removed"], outer.map(\.detail).joined(separator: "; "))
+        XCTAssertFalse(fm.fileExists(atPath: wt))
+    }
+
     func testWhereOpensLargeFoldersAndHiddenCollapses() throws {
         try make("home/projects/big/a", file: "x.bin")
         try make("home/projects/big/b", file: "y.bin")
