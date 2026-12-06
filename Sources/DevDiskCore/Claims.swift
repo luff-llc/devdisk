@@ -112,13 +112,7 @@ public enum Claims {
 
             if kind == .worktree {
                 guard let repo = Rules.linkedWorktreeRepository(path) else { result("kept", "not a linked git worktree"); continue }
-                let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain"], timeout: 20)
-                let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout: 20)
-                    .output.trimmingCharacters(in: .whitespacesAndNewlines)
-                let mainHead = Shell.run("git", ["-C", repo, "rev-parse", "HEAD"], timeout: 20).output.trimmingCharacters(in: .whitespacesAndNewlines)
-                let merged = Shell.run("git", ["-C", path, "merge-base", "--is-ancestor", "HEAD", mainHead], timeout: 20).status == 0
-                if status.status != 0 || !status.output.isEmpty { result("kept", "worktree has uncommitted changes"); continue }
-                if unpushed != "0" && !merged { result("kept", "worktree has commits that are neither merged nor pushed"); continue }
+                if let unsaved = Rules.unsavedWork(worktree: path, repo: repo) { result("kept", "worktree has " + unsaved); continue }
                 guard apply else { result("would-remove", "clean worktree of \(repo)"); continue }
                 let run = Shell.run("git", ["-C", repo, "worktree", "remove", path], timeout: 120)
                 run.status == 0 ? result("removed", "git worktree remove") : result("failed", "git worktree remove exited \(run.status)")
