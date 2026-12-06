@@ -133,7 +133,7 @@ public enum Claims {
                     return result("kept", "protected by the exclusion list (\(pattern))")
                 }
                 let current = store.live()
-                if let why = current.refusal(path, except: claim.id) { return result("kept", why) }
+                if let why = Claims.blocker(path, except: claim.id, current, index) { return result("kept", why) }
                 guard current.leases.contains(where: { $0.id == claim.id }) else {
                     return result("kept", "the claim ended")
                 }
@@ -173,7 +173,7 @@ public enum Claims {
                     }
                 }
 
-                if let why = store.live().refusal(path) { return restore("kept", why) }
+                if let why = Claims.blocker(path, except: nil, store.live(), index) { return restore("kept", why) }
                 if let repo {
                     let removed = Rules.removeWorktree(path, repo: repo)
                     return removed.ok ? result("removed", "git worktree remove; " + removed.detail)
@@ -199,6 +199,43 @@ public enum Claims {
             for lease in mine { try store.release(lease.id) }
             return mine.count
         }
+    }
+
+    /// What keeps an owner's claimed folder when the owner finishes it, or nil. Another owner's
+    /// claim on a folder around it never does: that owner removes the whole tree when it
+    /// finishes. Another owner's claim inside it does only while that claim is live: unexpired
+    /// (the lease files hold only those) and in use, meaning a running process works in it or
+    /// names it, or something in it changed within the last hour. Any other lease keeps it.
+    static func blocker(_ path: String, except own: String?, _ leases: PressroomLeases,
+                        _ index: Protection.InUseIndex, now: Date = Date()) -> String? {
+        if let file = leases.unreadable.first { return "pressroom lease file \(file) cannot be read, and it might cover this" }
+        let target = PressroomLeases.pathKey(path)
+        for lease in leases.leases where lease.id != own {
+            let claim = claimKind(of: lease) != nil
+            for raw in lease.paths {
+                let leased = PressroomLeases.pathKey(raw)
+                let around = Files.contains(leased, target) && leased != target
+                let inside = Files.contains(target, leased) && leased != target
+                if claim && around { continue }
+                if claim && inside && !inUse(raw, index, now: now) { continue }
+                if around || inside || leased == target {
+                    return inside && claim
+                        ? "\(lease.holder) still uses a claim inside it (\(lease.kind), \(raw))"
+                        : "leased by \(lease.holder) through pressroom (\(lease.kind))"
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Whether a running process works in or names a folder, or something in it changed within the hour.
+    static func inUse(_ path: String, _ index: Protection.InUseIndex, now: Date) -> Bool {
+        // The index holds paths as processes give them; claims compare without case.
+        let key = PressroomLeases.pathKey(path)
+        let named = { (set: Set<String>) in set.contains(path) || set.contains { PressroomLeases.pathKey($0) == key } }
+        if named(index.working) || named(index.named) { return true }
+        let recent = { (p: String) in (Files.modified(p).map { now.timeIntervalSince($0) < 3600 }) ?? false }
+        return recent(path) || Files.children(path).prefix(500).contains(where: recent)
     }
 
     /// Hands removed folders to `pressroom prune --origin`, so their builds leave the lanes.
@@ -298,6 +335,9 @@ enum ClaimCommand {
         unscoped claims. --all includes every scope. --hook reads the owner from a Claude Code
         SessionEnd hook on standard input and includes every scope.
         Builds made from what it removes are pruned from pressroom's lanes afterwards.
+        Another owner's claim around a path never stops its owner finishing it. Another owner's
+        claim inside it holds it only while in use (a process in it, or a change within the
+        hour); otherwise the whole tree goes.
     """
 
     static func run(_ command: String, _ arguments: [String]) -> Int32 {
