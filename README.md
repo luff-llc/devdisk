@@ -82,7 +82,13 @@ everything. Tiers and ages are always computed fresh.
 | `containers` | Docker, OrbStack, Colima, Lima, Android emulator images. |
 
 Project roots default to whichever of `~/projects`, `~/code`, `~/Developer`, `~/src`, `~/work`,
-`~/repos`, `~/dev`, `~/git` exist. Override with `--root` or `DEVDISK_ROOTS=a:b`.
+`~/repos`, `~/dev`, `~/git` exist. Added to them, with no configuration: the folders holding claimed paths and the
+work trees Pressroom's lane builds came from (`~/ci`, `~/luff-ci/wt`). Under those, plain
+clones are judged like worktrees (safe only when clean or pushed, with no stash, no unpushed
+branch and 14 days idle), bare repositories nothing uses are offered for review after 30
+idle days, and folders that are not git are review, or safe when an expired scratch or cache
+claim named them and they have not changed since. `--root` or `DEVDISK_ROOTS=a:b` replaces
+all of this.
 
 ## Simulators
 
