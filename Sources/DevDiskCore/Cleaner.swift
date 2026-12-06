@@ -77,6 +77,13 @@ public enum Cleaner {
             }
             switch finding.action {
             case .delete:
+                // A plain clone may have gained commits, stashes or changes since the scan.
+                if isDirectory(finding.path + "/.git"), case .unsaved(let why) = Rules.repoState(finding.path) {
+                    result.outcome = "skipped"
+                    result.detail = "plain clone has " + why
+                    log(result, home: options.home)
+                    return result
+                }
                 // Inside pressroom's folders, removal goes through its delete lease so no job can
                 // take a lease on the path mid-removal (contract rule 17).
                 var deleteLease: String?

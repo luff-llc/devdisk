@@ -1013,6 +1013,89 @@ final class DevDiskTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: wt))
     }
 
+    /// Clones and scratch beside claimed or built work: found without configuration, and judged
+    /// as plain clones, bare repositories and folders that are not git.
+    func testDiscoveredRootsJudgeClonesBareReposAndScratch() throws {
+        var o = try options([.worktrees])
+        let home = o.home.path
+        let leases = home + "/.pressroom/leases"
+        try fm.createDirectory(atPath: leases, withIntermediateDirectories: true)
+        func claim(_ id: String, _ path: String, kind: String, expires: Double) throws {
+            try #"{"version":"pressroom.lease/1","id":"\#(id)","holder":"devdisk:claude:t","kind":"\#(kind)","mode":"in-use","paths":["\#(path)"],"created":1,"expires":\#(UInt64(expires))}"#
+                .write(toFile: leases + "/\(id).json", atomically: true, encoding: .utf8)
+        }
+        let now = Date().timeIntervalSince1970
+        let live = try make("home/ci/live")
+        try claim("c1", live, kind: "scratch", expires: now + 86400)
+        let slot = try make("home/.pressroom/lanes/colophon/rust-1.99.1/slot-0")
+        try make("home/luff-ci/wt/colophon-a")
+        try #"{"k":{"origin":"\#(home)/luff-ci/wt/colophon-a"}}"#.write(toFile: slot + "/pressroom-origins.json", atomically: true, encoding: .utf8)
+        try make("home/projects/elsewhere/x")
+        let found = Options.discoveredRoots(home: o.home, existing: o.roots, pressroom: URL(fileURLWithPath: home + "/.pressroom"))
+        XCTAssertEqual(Set(found.map(\.path)), [home + "/ci", home + "/luff-ci/wt"])
+
+        // A remote outside the home, and clones of it under ~/ci.
+        let remote = base.appendingPathComponent("remote.git").path
+        let seed = try make("seed")
+        git("init", "-q", "-b", "main", in: seed)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "one", in: seed)
+        git("clone", "-q", "--bare", seed, remote, in: base.path)
+        func clone(_ name: String) -> String {
+            git("clone", "-q", remote, home + "/ci/" + name, in: base.path)
+            return home + "/ci/" + name
+        }
+        func age(_ path: String, gitDir: String) throws {
+            let old = Date().addingTimeInterval(-40 * 86400)
+            for item in [path] + Files.children(path) + ["index", "HEAD", "FETCH_HEAD", "logs/HEAD"].map({ gitDir + "/" + $0 })
+                where fm.fileExists(atPath: item) {
+                try fm.setAttributes([.modificationDate: old], ofItemAtPath: item)
+            }
+        }
+        let clean = clone("clean")
+        let branch = clone("branch")
+        git("checkout", "-q", "-b", "side", in: branch)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "two", in: branch)
+        git("checkout", "-q", "main", in: branch)
+        let stashed = clone("stashed")
+        try "x".write(toFile: stashed + "/notes.txt", atomically: true, encoding: .utf8)
+        git("add", "notes.txt", in: stashed)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "stash", "-q", in: stashed)
+        let recent = clone("recent")
+        let mirror = home + "/ci/mirror.git"
+        git("clone", "-q", "--bare", remote, mirror, in: base.path)
+        for path in [clean, branch, stashed] { try age(path, gitDir: path + "/.git") }
+        try age(mirror, gitDir: mirror)
+        let notes = try make("home/ci/notes", daysOld: 40)
+        let scratch = try make("home/ci/old-scratch", daysOld: 40)
+        try claim("c2", scratch, kind: "scratch", expires: now - 10 * 86400)
+
+        o.scratchRoots = found
+        o.roots += found
+        let report = Scanner.scan(o)
+        func finding(_ path: String) -> Finding? { report.findings.first { $0.path == path } }
+        XCTAssertEqual(finding(clean)?.tier, .safe, finding(clean)?.reason ?? "missing")
+        XCTAssertEqual(finding(branch)?.tier, .review)
+        XCTAssertEqual(finding(branch)?.reason, "plain clone has branches with unpushed commits")
+        XCTAssertEqual(finding(stashed)?.reason, "plain clone has stashes")
+        XCTAssertEqual(finding(recent)?.tier, .review)
+        XCTAssertEqual(finding(mirror)?.tier, .review, finding(mirror)?.reason ?? "missing")
+        XCTAssertEqual(finding(notes)?.tier, .review)
+        XCTAssertEqual(finding(scratch)?.tier, .safe, finding(scratch)?.reason ?? "missing")
+        XCTAssertEqual(finding(live)?.tier, .info)
+        XCTAssertNil(finding(remote))
+
+        // A clone that gained a commit since the scan is kept when it would be removed.
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "late", in: clean)
+        var request = CleanRequest()
+        request.paths = [clean, scratch]
+        request.apply = true
+        let results = Cleaner.clean(report.findings, request, options: o)
+        XCTAssertEqual(results.first { $0.path == clean }?.outcome, "skipped")
+        XCTAssertTrue(fm.fileExists(atPath: clean))
+        XCTAssertEqual(results.first { $0.path == scratch }?.outcome, "removed")
+        XCTAssertFalse(fm.fileExists(atPath: scratch))
+    }
+
     func testCheckoutsAnAppPinsAreNeverRemoved() throws {
         var o = try options([.tmp])
         let store = try claimStore(o)
