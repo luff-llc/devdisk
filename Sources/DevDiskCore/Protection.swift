@@ -143,6 +143,12 @@ enum Protection {
                 finding.reason = "kept: pinned by \(by)"
                 return finding
             }
+            // Rebuildable output inside a pinned checkout: the normal rules, but 14 days idle.
+            if finding.tier == .safe, let by = pins.insideCheckout(finding.path),
+               (finding.ageDays ?? 0) < Pins.idleDays {
+                finding.tier = .review
+                finding.reason = "inside a checkout \(by) pins; used within \(Pins.idleDays) days"
+            }
             if let lease = leases.covering(finding.path) {
                 finding.tier = .info
                 finding.action = .none
