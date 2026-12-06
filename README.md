@@ -126,8 +126,18 @@ Disk claims are Pressroom leases. `devdisk claim` requires Pressroom and default
 seven days. Claim the same path again with the same owner and scope to renew it.
 `devdisk finish --apply` handles the owner's unscoped claims. Use `--scope NAME` for
 one scope or `--all` for every scope. Kept paths retain their claims.
-Upgrading from devdisk 0.9: run `python3 -I scripts/convert-claims-0.10.py` once on each
-machine, after Pressroom 0.2 is installed, to turn the old claims into Pressroom leases.
+Upgrading from devdisk 0.9, in this order, once per machine:
+
+```sh
+brew upgrade luff-llc/tap/pressroom luff-llc/tap/devdisk   # pressroom 0.2.2+, devdisk 0.10.1+
+pressroom service restart                                  # the daemon onto the new version, once idle
+python3 -I scripts/convert-claims-0.10.py                  # old claims become Pressroom leases
+```
+
+The script checks the pressroom command, the running daemon and devdisk first and says what
+to do if one is too old. It keeps each claim's owner, scope and remaining time (up to
+Pressroom's ten-year limit), and can be run again: a claim replaces the same holder's lease.
+devdisk refuses a pressroom older than 0.2 and names the copies it passed over.
 
 A finding is never `safe` while it is in use. After every scan devdisk checks the running
 processes and demotes a finding to `review` when:

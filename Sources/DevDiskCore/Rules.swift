@@ -328,6 +328,7 @@ enum Rules {
            let types = root["devicetypes"] as? [[String: Any]] {
             stockNames = Set(types.compactMap { $0["name"] as? String })
         }
+        var activeRuntimes: Set<String> = []
         if let data = Shell.run("xcrun", ["simctl", "list", "devices", "-j"]).output.data(using: .utf8),
            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let runtimes = root["devices"] as? [String: [[String: Any]]] {
@@ -337,6 +338,7 @@ enum Rules {
                     guard let udid = device["udid"] as? String, let dataPath = device["dataPath"] as? String else { continue }
                     let name = device["name"] as? String ?? udid
                     usedBy[runtime, default: []].append(name)
+                    if device["state"] as? String == "Booted" || leased.contains(udid) { activeRuntimes.insert(runtime) }
                     let used = age(device["lastUsedAt"])
                     var finding = Finding(
                         category: .simulators, path: (dataPath as NSString).deletingLastPathComponent,
@@ -370,9 +372,42 @@ enum Rules {
                 }
             }
         }
+        // The simulator SDKs the installed Xcode builds for: a runtime of one of these versions
+        // is the one Xcode runs tests on.
+        var sdks: [String: Set<[Int]>] = [:]
+        if let data = Shell.run("xcodebuild", ["-showsdks", "-json"], timeout: 30).output.data(using: .utf8),
+           let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for sdk in list {
+                if let platform = sdk["platform"] as? String, platform.hasSuffix("simulator"),
+                   let version = sdk["sdkVersion"] as? String {
+                    sdks[platform, default: []].insert(SimulatorRuntimes.version(version))
+                }
+            }
+        }
         if let data = Shell.run("xcrun", ["simctl", "runtime", "list", "-j"]).output.data(using: .utf8),
            let runtimes = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+            var newest: [String: [Int]] = [:]
+            for runtime in runtimes.values {
+                let platform = SimulatorRuntimes.platform(runtime["platformIdentifier"] as? String)
+                let version = SimulatorRuntimes.version(runtime["version"] as? String ?? "")
+                if newest[platform].map({ $0.lexicographicallyPrecedes(version) }) ?? true { newest[platform] = version }
+            }
             for (identifier, runtime) in runtimes {
+                let platform = SimulatorRuntimes.platform(runtime["platformIdentifier"] as? String)
+                let version = SimulatorRuntimes.version(runtime["version"] as? String ?? "")
+                let runtimeID = runtime["runtimeIdentifier"] as? String ?? ""
+                if runtime["deletable"] as? Bool == true, !sdks.isEmpty,
+                   SimulatorRuntimes.superseded(version: version, newest: newest[platform] ?? version,
+                                                xcodeNeeds: sdks[platform] ?? [], active: activeRuntimes.contains(runtimeID)) {
+                    let name = runtimeID.split(separator: ".").last.map(String.init) ?? identifier
+                    findings.append(Finding(
+                        category: .simulators, path: runtime["path"] as? String ?? identifier,
+                        bytes: (runtime["sizeBytes"] as? NSNumber)?.int64Value ?? 0, ageDays: age(runtime["lastUsedAt"]),
+                        tier: .safe,
+                        reason: "simulator runtime \(name), older than this Mac's newest for its platform; the installed Xcode does not use it and no booted or leased simulator runs on it",
+                        action: .command(["xcrun", "simctl", "runtime", "delete", identifier])))
+                    continue
+                }
                 let name = (runtime["runtimeIdentifier"] as? String)?.split(separator: ".").last.map(String.init) ?? identifier
                 let used = age(runtime["lastUsedAt"])
                 let devices = usedBy[runtime["runtimeIdentifier"] as? String ?? ""] ?? []
@@ -518,5 +553,26 @@ enum Rules {
             (".android/avd", .info, "Android emulator images"),
             ("Library/Android/sdk", .info, "Android SDK"),
         ])
+    }
+}
+
+/// Which simulator runtimes the installed Xcode has moved past.
+enum SimulatorRuntimes {
+    /// `com.apple.platform.iphonesimulator` → `iphonesimulator`.
+    static func platform(_ identifier: String?) -> String {
+        (identifier ?? "").split(separator: ".").last.map(String.init) ?? ""
+    }
+
+    /// `27.0.1` → [27, 0, 1]; trailing zeros dropped so 27.0 and 27 compare equal.
+    static func version(_ text: String) -> [Int] {
+        var parts = text.split(separator: ".").compactMap { Int($0) }
+        while parts.count > 1, parts.last == 0 { parts.removeLast() }
+        return parts
+    }
+
+    /// A runtime may go without asking when it is older than the newest runtime of its platform,
+    /// no installed Xcode SDK is its version, and no booted or leased simulator runs on it.
+    static func superseded(version: [Int], newest: [Int], xcodeNeeds: Set<[Int]>, active: Bool) -> Bool {
+        !active && version.lexicographicallyPrecedes(newest) && !xcodeNeeds.contains(version)
     }
 }
