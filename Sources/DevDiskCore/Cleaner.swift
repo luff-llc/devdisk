@@ -106,6 +106,11 @@ public enum Cleaner {
                 if let id = deleteLease, let tool = Rules.pressroomTool() {
                     Shell.run(tool, ["delete-end", id], timeout: 30)
                 }
+            case .command(let argv) where argv.count == 6 && argv[0] == "git" && argv[1] == "-C"
+                && argv[3] == "worktree" && argv[4] == "remove":
+                let removed = Rules.removeWorktree(argv[5], repo: argv[2])
+                result.outcome = removed.ok ? "removed" : (removed.detail.hasPrefix("kept") ? "skipped" : "failed")
+                if !removed.ok { result.detail = removed.detail }
             case .command(let argv):
                 let run = Shell.run(argv[0], Array(argv.dropFirst()))
                 result.outcome = run.status == 0 ? "removed" : "failed"

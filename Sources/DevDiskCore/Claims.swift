@@ -140,16 +140,20 @@ public enum Claims {
                 if index.working.contains(path) { return result("kept", "a running process is working inside it") }
 
                 let repo: String?
+                var pushedNote: String?
                 if kind == .worktree {
                     guard let linked = Rules.linkedWorktreeRepository(path) else { return result("kept", "not a linked git worktree") }
-                    if let unsaved = Rules.unsavedWork(worktree: path, repo: linked) {
+                    let state = Rules.worktreeState(worktree: path, repo: linked)
+                    if case .unsaved(let unsaved) = state {
                         return result("kept", "worktree has " + unsaved)
                     }
                     repo = linked
+                    if case .pushed = state { pushedNote = state.note }
                 } else {
                     repo = nil
                 }
-                let detail = repo.map { "clean worktree of " + $0 } ?? "claimed \(kind.rawValue) folder"
+                let detail = repo.map { r in pushedNote.map { "worktree of \(r) with " + $0 } ?? "clean worktree of " + r }
+                    ?? "claimed \(kind.rawValue) folder"
                 guard apply else { return result("would-remove", detail) }
 
                 guard Double(claim.expires) > Date().timeIntervalSince1970 else {
@@ -171,9 +175,9 @@ public enum Claims {
 
                 if let why = store.live().refusal(path) { return restore("kept", why) }
                 if let repo {
-                    let run = Shell.run("git", ["-C", repo, "worktree", "remove", path], timeout: 120)
-                    return run.status == 0 ? result("removed", "git worktree remove")
-                        : restore("failed", "git worktree remove exited \(run.status)")
+                    let removed = Rules.removeWorktree(path, repo: repo)
+                    return removed.ok ? result("removed", "git worktree remove; " + removed.detail)
+                        : restore(removed.detail.hasPrefix("kept") ? "kept" : "failed", removed.detail)
                 }
                 do {
                     try FileManager.default.removeItem(atPath: path)
