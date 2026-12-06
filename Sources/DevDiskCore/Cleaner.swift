@@ -9,11 +9,22 @@ public struct CleanResult: Codable, Sendable {
     public var detail: String
 }
 
+struct CleanReport: Codable {
+    let freedBytes: Int64
+    let results: [CleanResult]
+
+    init(results: [CleanResult]) {
+        self.results = results
+        self.freedBytes = results.filter { $0.outcome == "removed" }.reduce(0) { $0 + $1.bytes }
+    }
+}
+
 public struct CleanRequest: Sendable {
     public var categories: Set<Category> = []
     public var paths: [String] = []
     public var allowReview = false
     public var apply = false
+    public var needBytes: Int64?
 
     public init() {}
 }
@@ -22,16 +33,30 @@ public enum Cleaner {
     /// Chooses findings to remove. Only scan findings are ever eligible; arbitrary paths are not.
     public static func select(_ findings: [Finding], _ request: CleanRequest) -> [Finding] {
         let paths = Set(request.paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        var seen: Set<String> = []
         let chosen = findings.filter { finding in
             guard finding.action != .none, finding.tier != .info else { return false }
             let named = paths.contains(URL(fileURLWithPath: finding.path).standardizedFileURL.path)
-            guard named || request.categories.contains(finding.category) else { return false }
-            return finding.tier == .safe || request.allowReview
+            let selected = request.needBytes != nil || named || request.categories.contains(finding.category)
+            let eligible = finding.tier == .safe || (request.needBytes == nil && request.allowReview)
+            return selected && eligible && seen.insert(finding.path).inserted
         }
         // Drop findings nested inside another chosen one; removing the parent covers them.
-        return chosen.filter { finding in
+        let distinct = chosen.filter { finding in
             !chosen.contains { $0.path != finding.path && Files.contains($0.path, finding.path) }
         }
+        guard let need = request.needBytes else { return distinct }
+        let oldest = distinct.sorted { lhs, rhs in
+            let left = lhs.ageDays ?? -1
+            let right = rhs.ageDays ?? -1
+            return left == right ? lhs.path < rhs.path : left > right
+        }
+        var remaining = need
+        return Array(oldest.prefix { finding in
+            guard remaining > 0 else { return false }
+            remaining -= min(remaining, finding.bytes)
+            return true
+        })
     }
 
     public static func clean(_ findings: [Finding], _ request: CleanRequest, options: Options) -> [CleanResult] {
@@ -52,8 +77,14 @@ public enum Cleaner {
                 // Inside pressroom's folders, removal goes through its delete lease so no job can
                 // take a lease on the path mid-removal (contract rule 17).
                 var deleteLease: String?
-                if Files.contains(pressroomFolder.path, finding.path), let tool = Rules.pressroomTool() {
-                    let begin = Shell.run(tool, ["delete-begin", "--holder", "devdisk", finding.path], timeout: 30)
+                if Files.contains(PressroomLeases.pathKey(pressroomFolder.path), PressroomLeases.pathKey(finding.path)) {
+                    guard let tool = Rules.pressroomTool() else {
+                        result.outcome = "skipped"
+                        result.detail = "pressroom is required to remove paths in its home"
+                        return result
+                    }
+                    let begin = Shell.run(tool, ["delete-begin", "--holder", "devdisk", finding.path],
+                                          timeout: 30, includeStderr: true)
                     guard begin.status == 0 else {
                         result.outcome = "skipped"
                         result.detail = "pressroom refused: " + begin.output.trimmingCharacters(in: .whitespacesAndNewlines)

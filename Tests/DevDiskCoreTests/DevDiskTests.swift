@@ -158,7 +158,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     private func lease(_ owner: String, _ udid: String, hours: Double = 4) -> Lease {
-        Lease(owner: owner, kind: "simulator", id: udid, createdAt: Date(), expiresAt: Date().addingTimeInterval(hours * 3600))
+        Lease(owner: owner, kind: .simulator, id: udid, createdAt: Date(), expiresAt: Date().addingTimeInterval(hours * 3600))
     }
 
     func testPickReusesPoolBeforeCreating() {
@@ -272,7 +272,7 @@ final class DevDiskTests: XCTestCase {
         limits.leaseIdle = 1200
         let now = Date()
         func sim(_ id: String, age: Double, lastActive: Double? = nil) -> Lease {
-            Lease(owner: "o", kind: "simulator", id: id, createdAt: now.addingTimeInterval(-age), expiresAt: now.addingTimeInterval(3600),
+            Lease(owner: "o", kind: .simulator, id: id, createdAt: now.addingTimeInterval(-age), expiresAt: now.addingTimeInterval(3600),
                   lease: "sim-\(id)", lastActiveAt: lastActive.map { now.addingTimeInterval(-$0) })
         }
         var leases = [sim("OLD", age: 1800), sim("NEW", age: 300), sim("USED", age: 1800, lastActive: 300),
@@ -281,7 +281,7 @@ final class DevDiskTests: XCTestCase {
         SimPlanner.observe(&leases, inUse: ["SEEN"], now: now)
         XCTAssertEqual(SimPlanner.idleLeases(leases, inUse: [], limits: limits, now: now).map(\.id), ["OLD", "BUSY"],
                        "a lease seen in use counts its idle time from that moment")
-        let older = Lease(owner: "o", kind: "simulator", id: "UDID-1", createdAt: now, expiresAt: now.addingTimeInterval(60))
+        let older = Lease(owner: "o", kind: .simulator, id: "UDID-1", createdAt: now, expiresAt: now.addingTimeInterval(60))
         XCTAssertEqual(older.leaseID, "UDID-1", "a lease written before lease ids answers to its UDID")
     }
 
@@ -289,13 +289,12 @@ final class DevDiskTests: XCTestCase {
         let store = LeaseStore(url: base.appendingPathComponent("state/leases.json"))
         let now = Date()
         store.mutate { leases in
-            leases.append(Lease(owner: "fawn", kind: "simulator", id: "U1", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-a"))
-            leases.append(Lease(owner: "fawn", kind: "simulator", id: "U2", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-b"))
-            leases.append(Lease(owner: "fawn", kind: "claim:worktree", id: "/tmp/x", createdAt: now, expiresAt: now.addingTimeInterval(3600)))
+            leases.append(Lease(owner: "fawn", kind: .simulator, id: "U1", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-a"))
+            leases.append(Lease(owner: "fawn", kind: .simulator, id: "U2", createdAt: now, expiresAt: now.addingTimeInterval(3600), lease: "sim-b"))
         }
         XCTAssertEqual(SimCommand.run(["release", "--owner", "fawn", "--keep-booted"], store: store), 2,
                        "an owner-wide release refuses while the owner holds several simulators")
-        XCTAssertEqual(store.read().count, 3)
+        XCTAssertEqual(store.read().count, 2)
         XCTAssertEqual(SimCommand.run(["renew", "--lease", "sim-b", "--ttl", "2h"], store: store), 0)
         let renewed = try XCTUnwrap(store.read().first { $0.lease == "sim-b" })
         XCTAssertGreaterThan(renewed.expiresAt, now.addingTimeInterval(7000))
@@ -306,7 +305,7 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(SimCommand.run(["release", "--lease", "sim-a", "--keep-booted"], store: store), 0)
         XCTAssertEqual(store.read().compactMap(\.lease), ["sim-b"])
         XCTAssertEqual(SimCommand.run(["release", "--owner", "fawn", "--keep-booted"], store: store), 0, "one lease left: --owner ends it")
-        XCTAssertEqual(store.read().map(\.kind), ["claim:worktree"], "claims are not simulator leases")
+        XCTAssertTrue(store.read().isEmpty)
         XCTAssertEqual(SimCommand.run(["renew", "--lease", "sim-a"], store: store), 1, "renewing an ended lease fails")
     }
 
@@ -517,21 +516,29 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == pending }?.tier, .safe, "processing.json with VALID counts")
     }
 
-    func testRoomPlanNamesSafeFindings() {
+    func testRoomPlanAndCleanNeedSelectOldestSafeFindings() {
         let gb: Int64 = 1 << 30
         let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 22 * gb, freeIncludingPurgeableBytes: 30 * gb, pressure: "critical")
-        let finding = { (path: String, size: Int64, tier: Tier) in
-            Finding(category: .artifacts, path: path, bytes: size * gb, tier: tier, reason: "", action: .delete)
-        }
-        let report = ScanReport(volume: volume, roots: [], findings: [
-            finding("/a", 1, .safe), finding("/b", 3, .safe), finding("/c", 9, .review), finding("/d", 2, .safe),
-        ], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
-        XCTAssertTrue(RoomPlan.plan(need: 1 * gb, floor: 20 * gb, volume: volume) { report }.enough)
+        let findings = [
+            Finding(category: .tmp, path: "/old", bytes: gb, ageDays: 12, tier: .safe, reason: "", action: .delete),
+            Finding(category: .artifacts, path: "/unknown", bytes: 10 * gb, tier: .safe, reason: "", action: .delete),
+            Finding(category: .caches, path: "/review", bytes: 9 * gb, ageDays: 99, tier: .review, reason: "", action: .delete),
+            Finding(category: .browsers, path: "/newer", bytes: 3 * gb, ageDays: 7, tier: .safe, reason: "", action: .delete),
+        ]
+        let report = ScanReport(volume: volume, roots: [], findings: findings, totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        XCTAssertTrue(RoomPlan.plan(need: gb, floor: 20 * gb, volume: volume) { report }.enough)
         let plan = RoomPlan.plan(need: 6 * gb, floor: 20 * gb, volume: volume) { report }
         XCTAssertFalse(plan.enough)
         XCTAssertEqual(plan.shortfallBytes, 4 * gb)
-        XCTAssertEqual(plan.findings.map(\.path), ["/b", "/d"], "largest safe findings first, review items never")
+        XCTAssertEqual(plan.findings.map(\.path), ["/old", "/newer"])
         XCTAssertTrue(plan.coverable)
+
+        var request = CleanRequest()
+        request.needBytes = 5 * gb
+        request.allowReview = true
+        let results = Cleaner.clean(findings, request, options: Options())
+        XCTAssertEqual(results.map(\.path), ["/old", "/newer", "/unknown"])
+        XCTAssertEqual(CleanReport(results: results).freedBytes, 0, "dry runs free nothing")
     }
 
     func testKeyedCacheKeepsNewestKeys() throws {
@@ -578,7 +585,8 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(findings.first { $0.path == leased }?.tier, .info, "a path inside a leased worktree is left alone")
         XCTAssertEqual(findings.first { $0.path == other }?.tier, .safe)
 
-        try "not json".write(to: leases.appendingPathComponent("broken.json"), atomically: true, encoding: .utf8)
+        let duplicate = lease.replacingOccurrences(of: #""id":"j1""#, with: #""id":"broken","\u0069d":"broken""#)
+        try duplicate.write(to: leases.appendingPathComponent("broken.json"), atomically: true, encoding: .utf8)
         findings = Scanner.scan(o).findings
         XCTAssertEqual(findings.first { $0.path == other }?.tier, .review, "an unreadable lease could cover anything")
 
@@ -586,6 +594,7 @@ final class DevDiskTests: XCTestCase {
         try fm.removeItem(at: leases.appendingPathComponent("broken.json"))
         findings = Scanner.scan(o).findings
         let late = lease.replacingOccurrences(of: "projects/app", with: "projects/web")
+            .replacingOccurrences(of: "j1", with: "j2")
         try late.write(to: leases.appendingPathComponent("j2.json"), atomically: true, encoding: .utf8)
         o.pressroom = nil
         var request = CleanRequest()
@@ -614,73 +623,98 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == target }?.tier, .safe, "an exception reopens target/")
     }
 
-    func testClaimsProtectAndFinishRemoves() throws {
-        var o = try options([.tmp])
-        let store = LeaseStore(url: base.appendingPathComponent("home/.local/state/devdisk/leases.json"))
+    /// A scratch lease store with a CLI double for the two Pressroom lease mutations.
+    private func claimStore(_ o: Options) throws -> ClaimStore {
+        let tool = base.appendingPathComponent("pressroom-fixture")
+        try #"""
+        #!/bin/sh
+        set -eu
+        dir="$PRESSROOM_HOME/leases"
+        mkdir -p "$dir"
+        [ "$1" = lease ]
+        case "$2" in
+        add)
+            [ "$3" = --json ] && [ "$4" = --kind ] && [ "$6" = --mode ] && [ "$7" = in-use ]
+            [ "$8" = --ttl-hours ] && [ "${10}" = --holder ] && [ "${12}" = -- ]
+            id="fixture-$$"
+            expires=$(($(date +%s) + 3600))
+            printf '{"version":"pressroom.lease/1","id":"%s","holder":"%s","kind":"%s","mode":"in-use","paths":["%s"],"created":1,"expires":%s}\n' \
+                "$id" "${11}" "$5" "${13}" "$expires" > "$dir/$id.json"
+            printf '{"id":"%s","expires":%s}\n' "$id" "$expires"
+            ;;
+        release)
+            rm "$dir/$3.json"
+            if [ -f "$PRESSROOM_HOME/racing.json" ]; then
+                mv "$PRESSROOM_HOME/racing.json" "$dir/racing.json"
+            fi
+            ;;
+        *) exit 1 ;;
+        esac
+        """#.write(to: tool, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        return ClaimStore(folder: o.home.appendingPathComponent(".pressroom"), tool: tool.path)
+    }
+
+    func testClaimRenewsAPathAndProtectsFindingsInEveryCategory() throws {
+        let o = try options([.tmp])
+        let store = try claimStore(o)
         let scratch = try make("tmp/session-a-clone", daysOld: 10)
-        let build = try make("tmp/session-a-build", daysOld: 0)
-        let theirs = try make("tmp/session-b-clone", daysOld: 10)
-        o.pressroom = PressroomLeases()
-        Claims.claim([scratch], kind: .scratch, owner: "a", ttl: 3600, store: store)
-        Claims.claim([build], kind: .build, owner: "a", ttl: 3600, store: store)
-        Claims.claim([theirs], kind: .scratch, owner: "b", ttl: 3600, store: store)
+        let holder = Claims.holder("a", scope: "work")
+        let old = try Claims.claim([scratch, scratch], kind: .scratch, holder: holder, ttl: 3600, store: store)
+        let renewed = try Claims.claim([scratch], kind: .build, holder: holder, ttl: 7200, store: store)
+        XCTAssertEqual(old.count, 1)
+        XCTAssertEqual(Claims.live(store).map(\.id), renewed.map(\.id))
+        XCTAssertNotEqual(old.first?.id, renewed.first?.id)
+        XCTAssertEqual(Claims.live(store).first?.holder, "devdisk:a/work")
 
-        let findings = Scanner.scan(o).findings
-        XCTAssertEqual(findings.first { $0.path == scratch }?.tier, .info, "a live claim keeps other cleanups away, however old")
-
-        let dry = Claims.finish(owner: "a", apply: false, options: o, store: store, activity: Activity())
-        XCTAssertEqual(Set(dry.map(\.outcome)), ["would-remove"])
-        XCTAssertTrue(fm.fileExists(atPath: build))
-
-        let done = Claims.finish(owner: "a", apply: true, options: o, store: store, activity: Activity())
-        XCTAssertEqual(done.filter { $0.outcome == "removed" }.count, 2, "fresh build output goes too: its owner is done with it")
-        XCTAssertFalse(fm.fileExists(atPath: scratch))
-        XCTAssertTrue(fm.fileExists(atPath: theirs), "another owner's claim is untouched")
-        XCTAssertEqual(Claims.live(store).map(\.owner), ["b"], "the finished owner's claims are dropped")
+        var options = o
+        options.pressroom = store.live()
+        let findings = DevDiskCore.Category.allCases.map {
+            Finding(category: $0, path: scratch, tier: .safe, reason: "", action: .delete)
+        }
+        let protected = Protection.apply(findings, options, activity: Activity())
+        XCTAssertTrue(protected.allSatisfy { $0.tier == .info && $0.action == .none })
     }
 
-    func testSubagentFinishesOnlyItsScopeAndReleaseGivesUpOnePath() throws {
+    func testFinishAndReleaseRespectScopesAndKeepCoveredClaims() throws {
         var o = try options([.tmp])
-        o.pressroom = PressroomLeases()
-        let store = LeaseStore(url: base.appendingPathComponent("home/.local/state/devdisk/leases.json"))
-        // One session id, shared by the session and its subagent.
-        let parents = try make("tmp/parent-worktree-build", daysOld: 0)
-        let subagents = try make("tmp/subagent-build", daysOld: 0)
-        let done = try make("tmp/parent-done-build", daysOld: 0)
-        Claims.claim([parents, done], kind: .build, owner: "claude:s", ttl: 3600, store: store)
-        Claims.claim([subagents], kind: .build, owner: "claude:s", ttl: 3600, store: store, scope: "explore")
+        let store = try claimStore(o)
+        let general = try make("tmp/general")
+        let scoped = try make("tmp/scoped")
+        let covered = try make("tmp/covered")
+        let excluded = try make("tmp/excluded")
+        let working = try make("tmp/working")
+        let race = try make("tmp/race")
+        o.excludes = [excluded]
+        o.activity = Activity(workingDirectories: [working])
+        let holder = Claims.holder("a", scope: nil)
+        _ = try Claims.claim([general, covered, excluded, working, race], kind: .build, holder: holder, ttl: 3600, store: store)
+        _ = try Claims.claim([scoped], kind: .scratch, holder: Claims.holder("a", scope: "work"), ttl: 3600, store: store)
+        _ = try store.add(covered, kind: .build, holder: "another-tool", ttl: 3600)
 
+        let dry = try Claims.finish(owner: "a", apply: false, options: o, store: store, selection: .scope(nil))
+        XCTAssertEqual(dry.filter { $0.outcome == "would-remove" }.map(\.path).sorted(), [general, race].sorted())
+        XCTAssertTrue(fm.fileExists(atPath: general))
         var handed: [String] = []
-        let sub = Claims.finish(owner: "claude:s", apply: true, options: o, store: store, activity: Activity(),
-                                selection: .scope("explore"), afterRemoval: { handed += $0 })
-        XCTAssertEqual(sub.map(\.path), [Claims.resolve(subagents)])
-        XCTAssertFalse(fm.fileExists(atPath: subagents))
-        XCTAssertTrue(fm.fileExists(atPath: parents), "the subagent's finish leaves its parent's claims")
-        XCTAssertEqual(handed, [Claims.resolve(subagents)], "removed folders go to pressroom prune")
-        XCTAssertEqual(Set(Claims.live(store).map(\.id)), Set([parents, done].map(Claims.resolve)))
+        let scopedResult = try Claims.finish(owner: "a", apply: true, options: o, store: store,
+                                             selection: .scope("work"), afterRemoval: { handed += $0 })
+        XCTAssertEqual(scopedResult.map(\.outcome), ["removed"])
+        XCTAssertEqual(handed, [scoped])
+        XCTAssertFalse(fm.fileExists(atPath: scoped))
 
-        let released = Claims.finish(owner: "claude:s", apply: true, options: o, store: store, activity: Activity(),
-                                     selection: .paths([done]))
+        let expiry = Int(Date().timeIntervalSince1970) + 3600
+        let racing = #"{"version":"pressroom.lease/1","id":"racing","holder":"agent:late","kind":"build","mode":"in-use","paths":["\#(race)"],"created":1,"expires":\#(expiry)}"#
+        try racing.write(to: store.folder.appendingPathComponent("racing.json"), atomically: true, encoding: .utf8)
+        let raceResult = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .paths([race]))
+        XCTAssertEqual(raceResult.map(\.outcome), ["kept"])
+        XCTAssertTrue(fm.fileExists(atPath: race))
+
+        let released = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .paths([general]))
         XCTAssertEqual(released.map(\.outcome), ["removed"])
-        XCTAssertFalse(fm.fileExists(atPath: done))
-        XCTAssertEqual(Claims.live(store).map(\.id), [Claims.resolve(parents)], "release drops only that claim")
-    }
-
-    func testSweepAgentRunsSweepApply() {
-        let plist = SweepCommand.agentPlist(program: "/opt/homebrew/bin/devdisk", every: 3600, log: "/tmp/x.log")
-        XCTAssertNotNil(try? PropertyListSerialization.propertyList(from: Data(plist.utf8), format: nil))
-        XCTAssertTrue(plist.contains("<string>sweep</string><string>--apply</string>"))
-        XCTAssertTrue(plist.contains("<integer>3600</integer>"))
-    }
-
-    func testSweepRemovesTheSafeTierOnlyNearTheFloor() {
-        let gb: Int64 = 1 << 30
-        XCTAssertTrue(SweepCommand.lowOnSpace(free: 21 * gb, floor: 20 * gb, margin: 15 * gb),
-                      "21 GB free with a 20 GB floor: clean before a build is refused")
-        XCTAssertTrue(SweepCommand.lowOnSpace(free: 34 * gb, floor: 20 * gb, margin: 15 * gb))
-        XCTAssertFalse(SweepCommand.lowOnSpace(free: 35 * gb, floor: 20 * gb, margin: 15 * gb), "caches stay warm while there is room")
-        XCTAssertFalse(SweepCommand.lowOnSpace(free: 400 * gb, floor: 20 * gb, margin: 15 * gb))
-        XCTAssertTrue(SweepCommand.usage.contains("devdisk clean --all-safe --apply"), "the sweep removes exactly the safe tier")
+        XCTAssertFalse(fm.fileExists(atPath: general))
+        let kept = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(Set(kept.filter { $0.outcome == "kept" }.map(\.path)), [covered, excluded, working, race])
+        XCTAssertEqual(Set(Claims.live(store).flatMap(\.paths)), [covered, excluded, working, race])
     }
 
     func testNodeModulesWithoutALockfileNeedsReview() throws {
@@ -736,9 +770,8 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testFinishKeepsDirtyWorktree() throws {
-        var o = try options([.tmp])
-        o.pressroom = PressroomLeases()
-        let store = LeaseStore(url: base.appendingPathComponent("home/.local/state/devdisk/leases.json"))
+        let o = try options([.tmp])
+        let store = try claimStore(o)
         let repo = base.appendingPathComponent("home/projects/repo").path
         try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
         git("init", "-q", "-b", "main", in: repo)
@@ -746,14 +779,13 @@ final class DevDiskTests: XCTestCase {
         let wt = base.appendingPathComponent("tmp/wt").path
         git("worktree", "add", "-q", "-b", "feature", wt, in: repo)
         try "change".write(toFile: wt + "/new.txt", atomically: true, encoding: .utf8)
-        Claims.claim([wt], kind: .worktree, owner: "a", ttl: 3600, store: store)
-        let results = Claims.finish(owner: "a", apply: true, options: o, store: store, activity: Activity())
+        _ = try Claims.claim([wt], kind: .worktree, holder: "devdisk:a", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all)
         XCTAssertEqual(results.first?.outcome, "kept")
         XCTAssertTrue(fm.fileExists(atPath: wt + "/new.txt"))
 
         try fm.removeItem(atPath: wt + "/new.txt")
-        Claims.claim([wt], kind: .worktree, owner: "a", ttl: 3600, store: store)
-        XCTAssertEqual(Claims.finish(owner: "a", apply: true, options: o, store: store, activity: Activity()).first?.outcome, "removed",
+        XCTAssertEqual(try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all).first?.outcome, "removed",
                        "a clean worktree whose commit is on main leaves through git")
         XCTAssertFalse(fm.fileExists(atPath: wt))
     }

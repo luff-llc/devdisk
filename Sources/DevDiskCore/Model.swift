@@ -144,7 +144,9 @@ public func parseBytes(_ text: String) -> Int64? {
     let shifts: [Character: Int64] = ["K": 10, "M": 20, "G": 30, "T": 40]
     if let last = upper.last, let shift = shifts[last] {
         guard let value = Double(upper.dropLast()), value >= 0 else { return nil }
-        return Int64(value * Double(Int64(1) << shift))
+        let bytes = value * Double(Int64(1) << shift)
+        guard bytes < Double(Int64.max) else { return nil }
+        return Int64(bytes)
     }
     return Int64(upper).flatMap { $0 >= 0 ? $0 : nil }
 }

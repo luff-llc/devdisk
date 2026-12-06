@@ -10,7 +10,7 @@ public struct RoomPlan: Codable, Sendable {
     /// Free minus floor covers the need right now.
     public var enough: Bool
     public var shortfallBytes: Int64
-    /// Safe findings, largest first, that cover the shortfall; all safe findings if they cannot.
+    /// Safe findings, oldest first, that cover the shortfall; all safe findings if they cannot.
     public var findings: [Finding]
     public var findingsBytes: Int64
     /// Whether cleaning `findings` would cover the shortfall, by measured size. APFS clones
@@ -31,19 +31,17 @@ public struct RoomPlan: Codable, Sendable {
     }
 
     public static func plan(need: Int64, floor: Int64, volume: VolumeStatus, scan: () -> ScanReport) -> RoomPlan {
-        let shortfall = max(0, need - (volume.freeBytes - floor))
-        var plan = RoomPlan(freeBytes: volume.freeBytes, floorBytes: floor, needBytes: need, enough: shortfall == 0,
-                            shortfallBytes: shortfall, findings: [], findingsBytes: 0, coverable: shortfall == 0, command: [])
-        guard shortfall > 0 else { return plan }
+        let (shortfall, overflow) = need.subtractingReportingOverflow(volume.freeBytes - floor)
+        let missing = overflow ? Int64.max : max(0, shortfall)
+        var plan = RoomPlan(freeBytes: volume.freeBytes, floorBytes: floor, needBytes: need, enough: missing == 0,
+                            shortfallBytes: missing, findings: [], findingsBytes: 0, coverable: missing == 0, command: [])
+        guard missing > 0 else { return plan }
         var request = CleanRequest()
-        request.categories = Set(Category.allCases)
-        let safe = Cleaner.select(scan().findings, request).sorted { $0.bytes > $1.bytes }
-        for finding in safe where plan.findingsBytes < shortfall {
-            plan.findings.append(finding)
-            plan.findingsBytes += finding.bytes
-        }
-        plan.coverable = plan.findingsBytes >= shortfall
-        plan.command = ["devdisk", "clean"] + plan.findings.flatMap { ["--path", $0.path] } + ["--apply"]
+        request.needBytes = missing
+        plan.findings = Cleaner.select(scan().findings, request)
+        plan.findingsBytes = plan.findings.reduce(0) { $0 + $1.bytes }
+        plan.coverable = plan.findingsBytes >= missing
+        plan.command = ["devdisk", "clean", "--need", String(missing), "--apply"]
         return plan
     }
 }

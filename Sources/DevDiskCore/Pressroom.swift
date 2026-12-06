@@ -3,10 +3,16 @@ import Foundation
 /// Live leases from pressroom, the gatekeeper that admits builds on this machine.
 /// Read straight from its lease files (`pressroom.lease/1`), so no daemon is needed.
 public struct PressroomLeases: Sendable {
-    public struct Lease: Sendable {
-        public var holder: String
-        public var kind: String
-        public var paths: [String]
+    public struct Lease: Codable, Sendable {
+        let version: String
+        public let id: String
+        public let holder: String
+        public let kind: String
+        let mode: String
+        public let paths: [String]
+        let created: UInt64
+        public let expires: UInt64
+        let pid: Int32?
     }
 
     public var leases: [Lease] = []
@@ -29,42 +35,93 @@ public struct PressroomLeases: Sendable {
 
     public static func load(from folder: URL, now: Date = Date()) -> PressroomLeases {
         var result = PressroomLeases()
-        for file in Files.children(folder.path + "/leases") where file.hasSuffix(".json") {
-            let name = (file as NSString).lastPathComponent
-            guard let data = FileManager.default.contents(atPath: file),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (object["version"] as? String)?.hasPrefix("pressroom.lease/") == true,
-                  let paths = object["paths"] as? [String], !paths.isEmpty,
-                  paths.allSatisfy({ $0.hasPrefix("/") && !$0.split(separator: "/").contains("..") }),
-                  let expires = (object["expires"] as? NSNumber)?.doubleValue else {
+        let directory = folder.appendingPathComponent("leases")
+        let files: [String]
+        do {
+            files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        } catch let error as NSError {
+            if !Self.missing(error) {
+                result.unreadable.append(directory.path)
+            }
+            return result
+        }
+
+        let decoder = JSONDecoder()
+        for name in files.sorted() where name.hasSuffix(".json") && !name.hasPrefix(".") {
+            let file = directory.appendingPathComponent(name)
+            let data: Data
+            do {
+                data = try Data(contentsOf: file)
+            } catch let error as NSError {
+                // The daemon may have released the lease after we listed it.
+                if !Self.missing(error) { result.unreadable.append(name) }
+                continue
+            }
+            guard Self.hasUniqueKeys(data, decoder: decoder),
+                  let lease = try? decoder.decode(Lease.self, from: data),
+                  lease.version == "pressroom.lease/1",
+                  name == lease.id + ".json",
+                  !lease.paths.isEmpty,
+                  lease.paths.allSatisfy({ path in
+                      path.hasPrefix("/") && path.split(separator: "/").allSatisfy { $0 != "." && $0 != ".." }
+                  }),
+                  lease.pid.map({ $0 > 0 }) ?? true else {
                 result.unreadable.append(name)
                 continue
             }
-            // Rule 10: live until its end, and only while its process exists.
-            if expires < now.timeIntervalSince1970 { continue }
-            if let pid = (object["pid"] as? NSNumber)?.int32Value, kill(pid, 0) != 0, errno == ESRCH { continue }
-            result.leases.append(Lease(holder: object["holder"] as? String ?? "unknown",
-                                       kind: object["kind"] as? String ?? "unknown", paths: paths))
+            // Rule 10: live until its end, and only while its process exists, if it names one.
+            if Double(lease.expires) <= now.timeIntervalSince1970 { continue }
+            if let pid = lease.pid, kill(pid, 0) != 0, errno == ESRCH { continue }
+            result.leases.append(lease)
         }
         return result
     }
 
-    /// The lease covering `path`: one that names it, a folder around it, or something inside it.
-    /// Compared without case, as on macOS.
-    public func covering(_ path: String) -> Lease? {
-        let target = path.lowercased()
+    // Match whole JSON string tokens, so a colon inside a path or holder cannot
+    // look like a field. Decode escaped keys before comparing their names.
+    private static let token = try! NSRegularExpression(pattern: #""(?:[^"\\]|\\.)*"(\s*:)?"#)
+
+    private static func hasUniqueKeys(_ data: Data, decoder: JSONDecoder) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        let source = text as NSString
+        var keys: Set<String> = []
+        for match in token.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let colon = match.range(at: 1)
+            guard colon.location != NSNotFound else { continue }
+            let literal = NSRange(location: match.range.location, length: colon.location - match.range.location)
+            guard let key = try? decoder.decode(String.self, from: Data(source.substring(with: literal).utf8)),
+                  keys.insert(key).inserted else { return false }
+        }
+        return true
+    }
+
+    private static func missing(_ error: NSError) -> Bool {
+        error.domain == NSCocoaErrorDomain &&
+            (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError)
+    }
+
+    /// One comparison for findings, claims and lease files, including /tmp and /private/tmp.
+    static func pathKey(_ path: String) -> String {
+        guard let real = realpath(path, nil) else { return path.lowercased() }
+        defer { free(real) }
+        return String(cString: real).lowercased()
+    }
+
+    /// The lease covering `path`, including a lease on its parent or descendant.
+    public func covering(_ path: String, except id: String? = nil) -> Lease? {
+        let target = Self.pathKey(path)
         return leases.first { lease in
-            lease.paths.contains { leased in
-                let leased = leased.lowercased()
+            lease.id != id && lease.paths.contains { leased in
+                let leased = Self.pathKey(leased)
                 return Files.contains(leased, target) || Files.contains(target, leased)
             }
         }
     }
 
     /// Why `path` must be left alone, or nil.
-    public func refusal(_ path: String) -> String? {
-        if let lease = covering(path) { return "leased by \(lease.holder) through pressroom (\(lease.kind))" }
-        if !unreadable.isEmpty { return "pressroom lease file \(unreadable[0]) cannot be read, and it might cover this" }
+    public func refusal(_ path: String, except id: String? = nil) -> String? {
+        if let lease = covering(path, except: id) { return "leased by \(lease.holder) through pressroom (\(lease.kind))" }
+        if let file = unreadable.first { return "pressroom lease file \(file) cannot be read, and it might cover this" }
         return nil
     }
 }
@@ -113,8 +170,10 @@ extension Rules {
 
     /// The `pressroom` command, if installed.
     static func pressroomTool() -> String? {
-        for path in ["/opt/homebrew/bin/pressroom", "/usr/local/bin/pressroom", NSHomeDirectory() + "/.local/bin/pressroom"]
-        where FileManager.default.isExecutableFile(atPath: path) { return path }
-        return nil
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let folders = path.split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
+        return (folders + ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin"])
+            .map { $0 + "/pressroom" }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 }

@@ -6,15 +6,13 @@ enum Guide {
     folder or a worktree behind costs gigabytes, and nobody else knows it is safe to remove.
 
     Before heavy work (a fresh clone, a full build, a new simulator or worktree):
-    - Run `devdisk status --json`. `freeBytes` is free right now, the same figure as `df` and
-      pressroom's disk floor; `freeIncludingPurgeableBytes` adds space macOS may reclaim later and
-      is not something a build can count on. If `pressure` is `critical`, run `devdisk clean --all-safe --apply`
-      first. If it is still critical, stop and tell the user instead of building.
-    - Before a step that writes a known amount (a Release archive with its own DerivedData is
-      2-4 GB), run `devdisk status --need 4G`. It exits 0 when that fits above pressroom's floor,
-      and otherwise exits 3 and names the safe findings that would make room, with the exact
-      `devdisk clean --path ... --apply` command. Run that command only with the user's go-ahead
-      unless your instructions already allow cleaning safe findings.
+    - Before work that writes a known amount, run `devdisk status --need 4G`, for example.
+      It exits 0 when the work fits above Pressroom's floor, or 3 with the oldest safe findings
+      that would make room. Run a suggested cleanup only with the user's go-ahead unless your
+      instructions already allow cleaning safe findings.
+    - Declare the amount with `pressroom run --disk-gb 4 -- …`. With
+      `cleaner = /absolute/path/to/devdisk` in `~/.pressroom/machine.conf`, Pressroom asks
+      devdisk to free the shortfall when work waits on disk or free space drops below the floor.
 
     While working:
     - Put scratch clones and build output under the session's own temp directory, never loose in
@@ -26,8 +24,9 @@ enum Guide {
       --holder claude:$CLAUDE_CODE_SESSION_ID`, so output lands in pressroom's shared lane and the
       job is attributed to you. Leaving out `--toolchain` creates a second full lane.
     - Claim every scratch clone, build folder and worktree right after creating it:
-      `devdisk claim <path> --kind scratch|build|worktree`. Your session id is the owner. While the
-      claim lives (7 days, renewed by claiming again), no other session's cleanup touches it.
+      `devdisk claim <path> --kind scratch|build|worktree`. Your session id is the owner. Each
+      path gets its own Pressroom lease, which lasts 7 days and is renewed by claiming again
+      with the same owner and scope.
     - A subagent shares its session's id. As a subagent, claim with `--scope <your task>` and
       finish with `devdisk finish --scope <your task> --apply`, never `--all`.
 
