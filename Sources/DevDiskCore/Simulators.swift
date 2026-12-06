@@ -77,12 +77,13 @@ public enum SimPlanner {
     }
 
     public static func pick(devices: [SimDevice], leases: [Lease], owner: String, deviceType: String,
-                            runtime: String, limits: SimLimits, now: Date) -> Pick {
+                            runtime: String, limits: SimLimits, now: Date, inUse: Set<String> = []) -> Pick {
         let live = active(leases, now: now)
         let pool = devices.filter { $0.isPooled && $0.isAvailable && $0.deviceType == deviceType && $0.runtime == runtime }
         // Every acquire is a lease of its own: an owner that already holds a device gets another one,
         // so two runs under one owner never share a simulator (and one's release cannot end the other's).
-        let free = pool.filter { d in !live.contains { $0.id == d.udid } }
+        // A device something is using now is never handed out, leased or not.
+        let free = pool.filter { d in !live.contains { $0.id == d.udid } && !inUse.contains(d.udid) }
         // A booted free device is already warm; prefer it over booting another.
         if let device = free.first(where: \.isBooted) ?? free.first { return .reuse(device) }
         if pool.count >= limits.poolMax {
@@ -107,11 +108,11 @@ public enum SimPlanner {
     }
 
     public static func reap(devices: [SimDevice], usage: [String: SimUsage], leases: [Lease],
-                            limits: SimLimits, now: Date) -> [ReapAction] {
+                            limits: SimLimits, now: Date, inUse: Set<String> = []) -> [ReapAction] {
         let live = active(leases, now: now)
         let temp = try? NSRegularExpression(pattern: limits.tempPattern)
         return devices.compactMap { device in
-            if live.contains(where: { $0.id == device.udid }) { return nil }
+            if live.contains(where: { $0.id == device.udid }) || inUse.contains(device.udid) { return nil }
             let use = usage[device.udid] ?? SimUsage()
             func action(_ kind: String, _ reason: String) -> ReapAction {
                 ReapAction(udid: device.udid, name: device.name, action: kind, reason: reason,
@@ -175,10 +176,13 @@ public enum SimPlanner {
         return active
     }
 
-    /// Marks the live simulator leases whose device is in use now.
-    public static func observe(_ leases: inout [Lease], inUse: Set<String>, now: Date) {
-        for i in leases.indices where leases[i].kind == .simulator && leases[i].expiresAt > now && inUse.contains(leases[i].id) {
+    /// Marks the simulator leases whose device is in use now, and renews them: a lease is never
+    /// let lapse while its device is in use, even one already past its end, so a long test run
+    /// keeps its device. Call it before dropping expired leases.
+    public static func observe(_ leases: inout [Lease], inUse: Set<String>, ttl: TimeInterval, now: Date) {
+        for i in leases.indices where leases[i].kind == .simulator && inUse.contains(leases[i].id) {
             leases[i].lastActiveAt = now
+            leases[i].expiresAt = max(leases[i].expiresAt, now.addingTimeInterval(ttl))
         }
     }
 
@@ -305,5 +309,56 @@ enum SimHost {
     @discardableResult
     static func simctl(_ arguments: String...) -> ShellResult {
         Shell.run("xcrun", ["simctl"] + arguments, timeout: 300)
+    }
+}
+
+/// The line of callers waiting for a simulator (`acquire --wait`), first come first served.
+/// A waiter whose process has ended leaves the line by itself.
+public struct SimQueue: Sendable {
+    public struct Ticket: Codable, Equatable, Sendable {
+        public var id: String
+        public var line: String
+        public var owner: String
+        public var pid: Int32
+        public var since: Date
+    }
+
+    static let pollSeconds: TimeInterval = 5
+    public var url: URL
+    public init(url: URL) { self.url = url }
+
+    @discardableResult
+    func mutate<T>(_ body: (inout [Ticket]) -> T) -> T {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let lock = open(url.path + ".lock", O_CREAT | O_RDWR, 0o644)
+        if lock >= 0 { flock(lock, LOCK_EX) }
+        defer { if lock >= 0 { flock(lock, LOCK_UN); close(lock) } }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var tickets = (try? Data(contentsOf: url)).flatMap { try? decoder.decode([Ticket].self, from: $0) } ?? []
+        tickets.removeAll { kill($0.pid, 0) != 0 && errno == ESRCH }
+        let result = body(&tickets)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try? encoder.encode(tickets).write(to: url, options: .atomic)
+        return result
+    }
+
+    public func join(line: String, owner: String, pid: Int32 = getpid(), now: Date = Date()) -> Ticket {
+        let ticket = Ticket(id: UUID().uuidString, line: line, owner: owner, pid: pid, since: now)
+        mutate { $0.append(ticket) }
+        return ticket
+    }
+
+    public func leave(_ ticket: Ticket) { mutate { $0.removeAll { $0.id == ticket.id } } }
+
+    /// Who is ahead of `ticket` in its line; with no ticket, everyone waiting in `line`.
+    public func ahead(of ticket: Ticket?, line: String? = nil) -> [Ticket] {
+        mutate { tickets in
+            let wanted = ticket?.line ?? line
+            let queue = tickets.filter { $0.line == wanted }
+            guard let ticket else { return queue }
+            return Array(queue.prefix { $0.id != ticket.id })
+        }
     }
 }
