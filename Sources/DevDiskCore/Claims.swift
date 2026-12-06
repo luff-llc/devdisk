@@ -10,12 +10,17 @@ public enum ClaimKind: String, Codable, CaseIterable, Sendable {
     case scratch
     /// A git worktree: removed by `finish` only when clean and merged or pushed.
     case worktree
+    /// A folder of reusable entries, such as a CI runner's worktrees or build caches. The folder
+    /// stays; each direct child counts as used at the newer of its mtime and a `.devdisk-used`
+    /// stamp inside it, and one unused for longer than the claim's keep-days is safe to remove.
+    /// `finish` only drops the claim.
+    case cache
 }
 
 public struct FinishResult: Codable, Sendable {
     public var path: String
     public var kind: ClaimKind
-    /// `would-remove`, `removed`, `kept`, `gone` or `failed`.
+    /// `would-remove`, `removed`, `kept`, `gone`, `would-release`, `released` or `failed`.
     public var outcome: String
     public var detail: String
 }
@@ -32,18 +37,34 @@ public enum Claims {
         return nil
     }
 
+    public static let defaultKeepDays = 3
+    /// A cache claim carries its keep-days in its holder: `devdisk:OWNER[/SCOPE]#keep=N`.
+    static let keepMarker = "#keep="
+
     static func live(_ store: ClaimStore) -> [PressroomLeases.Lease] {
         store.live().leases.filter { claimKind(of: $0) != nil }
     }
 
-    private static func claimKind(of lease: PressroomLeases.Lease) -> ClaimKind? {
+    static func claimKind(of lease: PressroomLeases.Lease) -> ClaimKind? {
         guard lease.holder.hasPrefix(prefix), lease.paths.count == 1, lease.pid == nil,
               lease.mode == "in-use" else { return nil }
         return ClaimKind(rawValue: lease.kind)
     }
 
+    /// The keep-days of a cache claim, or nil for any other lease.
+    static func keepDays(of lease: PressroomLeases.Lease) -> Int? {
+        guard claimKind(of: lease) == .cache else { return nil }
+        guard let range = lease.holder.range(of: keepMarker) else { return defaultKeepDays }
+        return Int(lease.holder[range.upperBound...]).map { max(0, $0) }
+    }
+
     static func holder(_ owner: String, scope: String?) -> String {
         prefix + owner + (scope.map { "/" + $0 } ?? "")
+    }
+
+    /// The holder without a cache claim's keep-days.
+    static func baseHolder(_ holder: String) -> String {
+        holder.range(of: keepMarker).map { String(holder[..<$0.lowerBound]) } ?? holder
     }
 
     /// Replace a lease only once the new lease is safely in place.
@@ -58,7 +79,7 @@ public enum Claims {
                 let key = PressroomLeases.pathKey(path)
                 guard seen.insert(key).inserted else { continue }
                 let receipt = try store.add(path, kind: kind, holder: holder, ttl: ttl)
-                for old in current.leases where old.holder == holder && claimKind(of: old) != nil &&
+                for old in current.leases where baseHolder(old.holder) == baseHolder(holder) && claimKind(of: old) != nil &&
                     PressroomLeases.pathKey(old.paths[0]) == key {
                     try store.release(old.id)
                 }
@@ -76,10 +97,11 @@ public enum Claims {
 
         func takes(_ claim: PressroomLeases.Lease, owner: String) -> Bool {
             let unscoped = Claims.holder(owner, scope: nil)
-            let owned = claim.holder == unscoped || claim.holder.hasPrefix(unscoped + "/")
+            let holder = Claims.baseHolder(claim.holder)
+            let owned = holder == unscoped || holder.hasPrefix(unscoped + "/")
             switch self {
             case .all: return owned
-            case .scope(let scope): return claim.holder == Claims.holder(owner, scope: scope)
+            case .scope(let scope): return holder == Claims.holder(owner, scope: scope)
             case .paths(let paths):
                 return owned && paths.contains { PressroomLeases.pathKey($0) == PressroomLeases.pathKey(claim.paths[0]) }
             }
@@ -98,6 +120,11 @@ public enum Claims {
                 let path = claim.paths[0]
                 func result(_ outcome: String, _ detail: String) -> FinishResult {
                     FinishResult(path: path, kind: kind, outcome: outcome, detail: detail)
+                }
+                if kind == .cache {
+                    guard apply else { return result("would-release", "cache folder stays; only the claim ends") }
+                    do { try store.release(claim.id); return result("released", "cache folder stays; the claim ended") }
+                    catch { return result("failed", error.localizedDescription) }
                 }
                 guard FileManager.default.fileExists(atPath: path) else { return result("gone", "already removed") }
                 let finding = Finding(category: .tmp, path: path, tier: .safe, reason: "", action: .delete)
@@ -248,9 +275,13 @@ struct ClaimStore {
 /// The disk claim commands use the Pressroom lease files, including when its daemon is away.
 enum ClaimCommand {
     static let usage = """
-    devdisk claim <path>... [--kind build|scratch|worktree] [--owner ID] [--scope NAME] [--ttl 7d]
+    devdisk claim <path>... [--kind build|scratch|worktree|cache] [--keep-days 3] [--owner ID] [--scope NAME] [--ttl 7d]
         Take a Pressroom lease on each path this session created. The owner defaults to
         $DEVDISK_OWNER or the agent session id.
+        A cache claim keeps the folder and judges its direct children: each counts as used at the
+        newer of its mtime and a `.devdisk-used` stamp inside it (`touch DIR/.devdisk-used` when
+        reusing one). A child unused for more than --keep-days, not leased by a job, and, if it is
+        a git worktree, clean and pushed, is safe for `devdisk clean`.
         A subagent shares its session's id: it claims with --scope (or $DEVDISK_SCOPE), and
         finishes only that scope.
     devdisk claims [--owner ID] [--json]       list live claims
@@ -270,6 +301,7 @@ enum ClaimCommand {
         var paths: [String] = []
         var owner = Claims.defaultOwner()
         var kind = ClaimKind.build, ttl = Claims.defaultTTL, apply = false, json = false, hook = false
+        var keepDays: Int?
         var scope = ProcessInfo.processInfo.environment["DEVDISK_SCOPE"].flatMap { $0.isEmpty ? nil : $0 }
         var all = false
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -284,8 +316,11 @@ enum ClaimCommand {
             switch arg {
             case "--owner": owner = value()
             case "--kind":
-                guard let raw = value(), let parsed = ClaimKind(rawValue: raw) else { return fail("--kind is build, scratch or worktree") }
+                guard let raw = value(), let parsed = ClaimKind(rawValue: raw) else { return fail("--kind is build, scratch, worktree or cache") }
                 kind = parsed
+            case "--keep-days":
+                guard let parsed = value().flatMap({ Int($0) }), parsed >= 0 else { return fail("--keep-days needs a whole number of days, 0 or more") }
+                keepDays = parsed
             case "--ttl":
                 guard let parsed = value().flatMap(parseDuration), parsed.isFinite, parsed > 0 else { return fail("--ttl needs a duration such as 7d") }
                 ttl = parsed
@@ -313,7 +348,7 @@ enum ClaimCommand {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
-        if let owner, owner.isEmpty || owner.contains("/") { return fail("owner must be nonempty and cannot contain /") }
+        if let owner, owner.isEmpty || owner.contains("/") || owner.contains("#") { return fail("owner must be nonempty and cannot contain / or #") }
         do {
             switch command {
             case "claim":
@@ -321,7 +356,10 @@ enum ClaimCommand {
                 guard let owner else { return fail("no owner: pass --owner or set DEVDISK_OWNER") }
                 guard !paths.isEmpty else { return fail("claim needs at least one path") }
                 for path in paths where !FileManager.default.fileExists(atPath: path) { return fail("\(path) does not exist") }
-                let holder = Claims.holder(owner, scope: scope)
+                if keepDays != nil && kind != .cache { return fail("--keep-days goes with --kind cache") }
+                if let scope, scope.contains("#") { return fail("--scope cannot contain #") }
+                var holder = Claims.holder(owner, scope: scope)
+                if kind == .cache { holder += Claims.keepMarker + String(keepDays ?? Claims.defaultKeepDays) }
                 let added = try Claims.claim(paths, kind: kind, holder: holder, ttl: ttl, store: store)
                 if json { print(String(decoding: try encoder.encode(added), as: UTF8.self)) }
                 else {

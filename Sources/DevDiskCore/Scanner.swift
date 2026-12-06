@@ -59,7 +59,7 @@ public enum Scanner {
         let started = Date()
         let rules: [(Category, (Options) -> [Finding])] = [
             (.tmp, Rules.tmp), (.artifacts, Rules.artifacts), (.worktrees, Rules.worktrees), (.xcode, Rules.xcode),
-            (.simulators, Rules.simulators), (.caches, Rules.caches), (.caches, Rules.pressroom), (.browsers, Rules.browsers),
+            (.simulators, Rules.simulators), (.caches, Rules.caches), (.caches, Rules.pressroom), (.caches, Rules.cacheClaims), (.browsers, Rules.browsers),
             (.agents, Rules.agents), (.models, Rules.models), (.containers, Rules.containers),
         ].filter { o.categories.contains($0.0) }
 

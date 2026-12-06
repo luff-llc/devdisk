@@ -60,7 +60,12 @@ enum Rules {
         let merged = mainHead.status == 0 && Shell.run("git", ["-C", path, "merge-base", "--is-ancestor", "HEAD",
             mainHead.output.trimmingCharacters(in: .whitespacesAndNewlines)], timeout: 20).status == 0
         if !merged {
-            let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout: 20)
+            // A bare repository (a CI mirror) holds the remote's branches as its own, so a commit
+            // its branches or tags reach is on the remote. A detached HEAD counts the same way.
+            let bare = Shell.run("git", ["-C", repo, "rev-parse", "--is-bare-repository"], timeout: 20)
+                .output.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+            let pushed = bare ? ["--remotes", "--branches", "--tags"] : ["--remotes"]
+            let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not"] + pushed, timeout: 20)
             if unpushed.status != 0 || unpushed.output.trimmingCharacters(in: .whitespacesAndNewlines) != "0" {
                 return "commits that are neither merged nor pushed"
             }
@@ -73,12 +78,16 @@ enum Rules {
         return nil
     }
 
-    /// For a linked worktree, the main repository it belongs to.
+    /// For a linked worktree, the repository it belongs to: the main checkout, or a bare repository.
     static func linkedWorktreeRepository(_ path: String) -> String? {
-        // `.git` is a file reading "gitdir: <repo>/.git/worktrees/<name>".
-        guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8), text.hasPrefix("gitdir: "),
-              let range = text.range(of: "/.git/worktrees/") else { return nil }
-        return String(text[text.index(text.startIndex, offsetBy: 8)..<range.lowerBound])
+        // `.git` is a file reading "gitdir: <repo>/.git/worktrees/<name>", or
+        // "gitdir: <repo>.git/worktrees/<name>" for a bare repository; the path may be relative.
+        guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8), text.hasPrefix("gitdir: ") else { return nil }
+        var gitdir = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !gitdir.hasPrefix("/") { gitdir = ((path + "/" + gitdir) as NSString).standardizingPath }
+        guard let range = gitdir.range(of: "/worktrees/", options: .backwards) else { return nil }
+        let common = String(gitdir[..<range.lowerBound])
+        return common.hasSuffix("/.git") ? String(common.dropLast(5)) : common
     }
 
     // MARK: Build artifacts inside project roots
@@ -165,9 +174,13 @@ enum Rules {
         }
         if ignoredOutputNames.contains(name) {
             guard gitIgnores(path, in: dir) else { return [] }
-            return splitOutput(path, o) ?? [Finding(
-                category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .review,
-                reason: "git-ignored output folder; may hold release builds or evidence worth keeping",
+            if let parts = splitOutput(path, o) { return parts }
+            let idle = repoIdleDays(dir, now: o.now)
+            let repoIdle = (idle ?? 0) >= idleRepoDays
+            return [Finding(
+                category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: repoIdle ? .safe : .review,
+                reason: repoIdle ? "git-ignored output folder with no releases or evidence; nobody has worked in the repository for \(idle ?? 0) days"
+                                 : "git-ignored output folder; may hold release builds or evidence worth keeping",
                 action: .delete)]
         }
         return classifyOne(path, in: dir, o).map { [$0] } ?? []
@@ -352,6 +365,13 @@ enum Rules {
                         finding.reason = "simulator \(name) (\(runtimeName)) is booted"
                         finding.action = .none
                     } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
+                              name.hasPrefix(SimPlanner.poolPrefix), (device["dataPathSize"] as? NSNumber)?.int64Value ?? 1 > 0,
+                              let last = (device["lastUsedAt"] as? String).flatMap(iso.date),
+                              o.now.timeIntervalSince(last) >= limits.idle {
+                        finding.tier = .safe
+                        finding.reason = "pool simulator \(name) (\(runtimeName)), shut down and unleased for \(formatDuration(o.now.timeIntervalSince(last))); erasing empties its data and keeps it in the pool"
+                        finding.action = .command(["xcrun", "simctl", "erase", udid])
+                    } else if !leased.contains(udid), device["state"] as? String == "Shutdown",
                               temp?.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil,
                               (used ?? Int.max) >= Int(limits.tempAge / 86400) {
                         finding.tier = .safe
@@ -482,6 +502,9 @@ enum Rules {
         return findings
     }
 
+    /// A browser's downloaded on-device model, untouched this long, is safe: the browser fetches it again when it needs it.
+    static let browserModelDays = 30
+
     static func browsers(_ o: Options) -> [Finding] {
         // Chrome leaves a full copy of itself behind on every update: <user temp>/../X/com.google.Chrome.code_sign_clone
         var findings: [Finding] = []
@@ -498,11 +521,13 @@ enum Rules {
             }
         }
         let model = o.home.path + "/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel"
+        let modelAge = Files.ageDays(model, now: o.now)
         if isDirectory(model) {
             let stopped = Shell.run("/usr/bin/defaults", ["read", "com.google.Chrome", "GenAILocalFoundationalModelSettings"])
                 .output.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             findings.append(Finding(
-                category: .browsers, path: model, ageDays: Files.ageDays(model, now: o.now), tier: .review,
+                category: .browsers, path: model, ageDays: modelAge,
+                tier: (modelAge ?? 0) >= browserModelDays ? .safe : .review,
                 reason: stopped
                     ? "Chrome's on-device AI model; the policy that stops its download is set, so it stays gone"
                     : "Chrome's on-device AI model; Chrome downloads it again unless `defaults write com.google.Chrome GenAILocalFoundationalModelSettings -int 1` is set first (turns off Chrome's built-in AI), then Chrome is restarted",
