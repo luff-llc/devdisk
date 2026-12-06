@@ -267,6 +267,47 @@ final class DevDiskTests: XCTestCase {
                        "stock apps, devdisk itself and a shell that merely mentions a UDID are not use")
     }
 
+    func testLeftoverWidgetsAndPanelWatchersAreNotUseSoStraysAreReclaimed() {
+        // Seen 6 Dec 2026: three pooled simulators booted with no lease, held only by a Taupe widget
+        // extension left running after its tests, and a Claude simulator panel's notifyutil watcher.
+        let widget = "173264FC-8ECA-4915-8D11-E97ACE9B0361", watched = "B17399FE-1733-4748-B798-361370840239"
+        let leased = "722265F7-33EB-44C6-A90D-40E62E355422"
+        let ps = """
+          100     1  2048    02:14:49 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(widget)/data/var/run/launchd_bootstrap.plist
+          101   100  1024    02:14:23 /Users/x/Library/Developer/CoreSimulator/Devices/\(widget)/data/Containers/Bundle/Application/7D5/Taupe.app/PlugIns/TaupeWidgets.appex/TaupeWidgets -BSServiceDomains {}
+          200     1  2048    01:14:32 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(watched)/data/var/run/launchd_bootstrap.plist
+          201  1327  1024    01:09:40 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl spawn \(watched) notifyutil -v -w com.apple.backboardd.orientation
+          300     1  2048    02:43:51 launchd_sim /Users/x/Library/Developer/CoreSimulator/Devices/\(leased)/data/var/run/launchd_bootstrap.plist
+          301   300  1024       57:20 /Users/x/Library/Developer/CoreSimulator/Devices/\(leased)/data/Containers/Bundle/Application/CF3/Taupe.app/Taupe
+        """
+        let inUse = SimPlanner.activity(psOutput: ps)
+        XCTAssertEqual(inUse, [leased], "a leftover widget extension and a notifyutil watcher are not use")
+        let tricky = ps + """
+
+          400     1  4096       03:00 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test -scheme spawn -testPlan notifyutil -destination id=\(watched)
+          102   100  1024       01:00 /Users/x/Library/Developer/CoreSimulator/Devices/\(widget)/data/Containers/Bundle/Application/7D5/Taupe.app/Taupe --fixture /tmp/W.appex/Info.plist
+        """
+        XCTAssertEqual(SimPlanner.activity(psOutput: tricky), [leased, watched, widget],
+                       "an xcodebuild whose arguments look like a watcher, and an app whose arguments name an .appex, are use")
+
+        let now = Date()
+        func booted(_ name: String, _ udid: String) -> SimDevice {
+            SimDevice(udid: udid, name: name, state: "Booted", runtime: "R", deviceType: "T", isAvailable: true, dataBytes: 0, lastUsedAt: nil)
+        }
+        let devices = [booted("devdisk-iPhone-18-Pro-1", widget), booted("devdisk-iPhone-17-Pro-1", watched),
+                       booted("devdisk-iPhone-18-Pro-3", leased), booted("iPhone 18 Pro", "MINE")]
+        let leases = [Lease(owner: "taupe-queue", kind: .simulator, id: leased, createdAt: now, expiresAt: now.addingTimeInterval(3600))]
+        XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: inUse, now: now).map(\.udid), [widget, watched],
+                       "only unleased, unused pooled simulators are strays; a leased one and a non-pooled one never are")
+        // With nothing using it, a stray is still never taken while its lease is live.
+        XCTAssertEqual(SimPlanner.strays(devices: devices, leases: leases, inUse: [], now: now).map(\.udid), [widget, watched])
+
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
+        let usage = SimPlanner.usage(psOutput: ps)
+        let reaped = SimPlanner.reap(devices: devices, usage: usage, leases: leases, limits: limits, now: now, inUse: inUse)
+        XCTAssertEqual(reaped.map(\.udid), [widget, watched], "reap shuts pooled strays down after the lease idle time")
+    }
+
     func testIdleLeasesCountFromLastUse() {
         var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
         limits.leaseIdle = 1200

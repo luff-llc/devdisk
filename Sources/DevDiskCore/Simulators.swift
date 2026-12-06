@@ -120,7 +120,10 @@ public enum SimPlanner {
             }
             if !device.isAvailable { return action("delete", "its runtime is not installed, so it cannot boot") }
             if device.isBooted {
-                guard use.bootedSeconds >= limits.idle else { return nil }
+                // A pooled simulator with no lease and nothing using it is a stray: whoever booted it
+                // is done. It goes back to the pool after the lease idle time, not the 2h kept for
+                // simulators devdisk does not own.
+                guard use.bootedSeconds >= (device.isPooled ? limits.leaseIdle : limits.idle) else { return nil }
                 return action("shutdown", "booted \(formatDuration(use.bootedSeconds)) with no lease; data is kept")
             }
             let isTemp = temp?.firstMatch(in: device.name, range: NSRange(device.name.startIndex..., in: device.name)) != nil
@@ -132,9 +135,20 @@ public enum SimPlanner {
         }
     }
 
+    /// Pooled simulators that are booted with no live lease and nothing using them: left behind by
+    /// a run that ended without `release`. acquire shuts them down when it needs room to boot.
+    public static func strays(devices: [SimDevice], leases: [Lease], inUse: Set<String>, now: Date) -> [SimDevice] {
+        let live = active(leases, now: now)
+        return devices.filter { d in
+            d.isBooted && d.isPooled && !inUse.contains(d.udid) && !live.contains { $0.id == d.udid }
+        }
+    }
+
     /// Simulators in use right now: an app that is not part of the runtime (anything installed
     /// into the device, which includes a test runner) is running inside it, or a tool on the Mac
     /// (`xcodebuild`, `xctest`, `xcrun`/`simctl`) names its UDID on the command line.
+    /// Not use: an app extension (`.appex`, such as a widget) the system keeps alive after its app
+    /// and tests are gone, and a `simctl spawn <udid> notifyutil` watcher, which only listens.
     /// Input is the output of `ps -axo pid=,ppid=,rss=,etime=,command=`.
     public static func activity(psOutput: String) -> Set<String> {
         var parent: [Int: Int] = [:]
@@ -163,13 +177,20 @@ public enum SimPlanner {
         var active: Set<String> = []
         for (pid, command) in commands where roots[pid] == nil {
             if let udid = simulator(of: pid) {
-                if command.contains("/data/Containers/Bundle/Application/") || command.contains("XCTRunner")
-                    || command.contains(".xctest") {
+                // Judge by the executable, not its arguments. A path with a space cuts this short,
+                // which only ever counts more as use.
+                let executable = command.split(separator: " ").first ?? ""
+                let installed = executable.contains("/data/Containers/Bundle/Application/") && !executable.contains(".appex/")
+                if installed || command.contains("XCTRunner") || command.contains(".xctest") {
                     active.insert(udid)
                 }
             } else {
                 let tool = command.split(separator: " ").first.map { String($0.split(separator: "/").last ?? "") } ?? ""
                 guard tools.contains(tool) else { continue }
+                // `simctl spawn <udid> notifyutil …` (possibly behind `xcrun`) only listens.
+                let words = command.split(separator: " ")
+                if let simctl = words.firstIndex(where: { $0.split(separator: "/").last == "simctl" }), words.count > simctl + 3,
+                   words[simctl + 1] == "spawn", words[simctl + 3].split(separator: "/").last == "notifyutil" { continue }
                 for udid in Set(roots.values) where command.contains(udid) { active.insert(udid) }
             }
         }

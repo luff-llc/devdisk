@@ -75,6 +75,8 @@ enum SimCommand {
         var expiresAt: Date
         /// Idle leases this acquire released to make room.
         var releasedIdle: [Lease]
+        /// Pooled simulators booted with no lease that this acquire shut down to make room.
+        var shutStrays: [String] = []
     }
 
     private struct Refusal: Codable, Error {
@@ -185,6 +187,7 @@ enum SimCommand {
                 }
                 var devices = SimHost.devices()
                 var created = false
+                var shutStrays: [String] = []
                 var device: SimDevice
                 func choose() -> Result<SimDevice?, Refusal> {
                     switch SimPlanner.pick(devices: devices, leases: leases, owner: owner, deviceType: resolved.type,
@@ -222,6 +225,17 @@ enum SimCommand {
                 }
                 if boot, !device.isBooted {
                     var reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                    if reason != nil {
+                        // Pooled simulators left booted with no lease and nothing using them make room first.
+                        // Use is read again here: a test may have started while this acquire waited for the lock.
+                        let strays = SimPlanner.strays(devices: devices, leases: leases, inUse: inUse.union(SimHost.activity()), now: now)
+                        for stray in strays { SimHost.simctl("shutdown", stray.udid) }
+                        if !strays.isEmpty {
+                            shutStrays = strays.map(\.name)
+                            devices = SimHost.devices()
+                            reason = SimPlanner.bootRefusal(devices: devices, memoryLevel: SimHost.memoryLevel(), limits: limits)
+                        }
+                    }
                     if reason != nil, releaseIdle() {
                         // An idle lease's simulator is already booted: take it instead of booting another.
                         if let warm = devices.first(where: { d in d.isBooted && d.isPooled && d.isAvailable
@@ -258,7 +272,8 @@ enum SimCommand {
                 leases.append(Lease(owner: owner, kind: .simulator, id: device.udid, createdAt: now, expiresAt: expires,
                                     lease: id, lastActiveAt: now))
                 return .success(Acquired(lease: id, udid: device.udid, name: device.name, owner: owner, booted: device.isBooted,
-                                         created: created, expiresAt: expires, releasedIdle: released))
+                                         created: created, expiresAt: expires, releasedIdle: released,
+                                         shutStrays: shutStrays))
             }
             }
             let queue = SimQueue(url: store.url.deletingLastPathComponent().appendingPathComponent("sim-queue.json"))
@@ -298,6 +313,9 @@ enum SimCommand {
                     print(acquired.udid)
                     var note = "devdisk: lease \(acquired.lease) on \(acquired.name) for \(formatDuration(limits.leaseTTL)); "
                         + "end it with `devdisk sim release --lease \(acquired.lease)`"
+                    for name in acquired.shutStrays {
+                        note += "\ndevdisk: shut down \(name), booted with no lease and unused, to make room"
+                    }
                     for lease in acquired.releasedIdle {
                         note += "\ndevdisk: released idle lease \(lease.leaseID) (\(lease.owner)) to make room"
                     }
@@ -407,7 +425,16 @@ enum SimCommand {
             var deviceActions = SimPlanner.reap(devices: devices, usage: SimPlanner.usage(psOutput: processes),
                                                 leases: leases, limits: limits, now: now, inUse: inUse)
             if apply {
+                // Act under the lease lock, against leases and use as they are now: an acquire may have
+                // leased a device, or a test started on one, since the plan was made.
+                store.mutate { current in
+                let liveNow = SimPlanner.active(current, now: Date())
+                let usedNow = SimHost.activity()
                 for i in deviceActions.indices {
+                    if liveNow.contains(where: { $0.id == deviceActions[i].udid }) || usedNow.contains(deviceActions[i].udid) {
+                        deviceActions[i].outcome = "skipped"
+                        continue
+                    }
                     let ok: Bool
                     if deviceActions[i].action == "shutdown" {
                         ok = SimHost.simctl("shutdown", deviceActions[i].udid).status == 0
@@ -415,6 +442,7 @@ enum SimCommand {
                         ok = SimHost.simctl("delete", deviceActions[i].udid).status == 0
                     }
                     deviceActions[i].outcome = ok ? "done" : "failed"
+                }
                 }
             }
             actions += deviceActions
