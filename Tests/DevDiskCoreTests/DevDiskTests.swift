@@ -516,21 +516,29 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == pending }?.tier, .safe, "processing.json with VALID counts")
     }
 
-    func testRoomPlanNamesSafeFindings() {
+    func testRoomPlanAndCleanNeedSelectOldestSafeFindings() {
         let gb: Int64 = 1 << 30
         let volume = VolumeStatus(totalBytes: 900 * gb, freeBytes: 22 * gb, freeIncludingPurgeableBytes: 30 * gb, pressure: "critical")
-        let finding = { (path: String, size: Int64, tier: Tier) in
-            Finding(category: .artifacts, path: path, bytes: size * gb, tier: tier, reason: "", action: .delete)
-        }
-        let report = ScanReport(volume: volume, roots: [], findings: [
-            finding("/a", 1, .safe), finding("/b", 3, .safe), finding("/c", 9, .review), finding("/d", 2, .safe),
-        ], totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
-        XCTAssertTrue(RoomPlan.plan(need: 1 * gb, floor: 20 * gb, volume: volume) { report }.enough)
+        let findings = [
+            Finding(category: .tmp, path: "/old", bytes: gb, ageDays: 12, tier: .safe, reason: "", action: .delete),
+            Finding(category: .artifacts, path: "/unknown", bytes: 10 * gb, tier: .safe, reason: "", action: .delete),
+            Finding(category: .caches, path: "/review", bytes: 9 * gb, ageDays: 99, tier: .review, reason: "", action: .delete),
+            Finding(category: .browsers, path: "/newer", bytes: 3 * gb, ageDays: 7, tier: .safe, reason: "", action: .delete),
+        ]
+        let report = ScanReport(volume: volume, roots: [], findings: findings, totals: [:], belowMinimum: [:], sizesFromCache: 0, seconds: 0)
+        XCTAssertTrue(RoomPlan.plan(need: gb, floor: 20 * gb, volume: volume) { report }.enough)
         let plan = RoomPlan.plan(need: 6 * gb, floor: 20 * gb, volume: volume) { report }
         XCTAssertFalse(plan.enough)
         XCTAssertEqual(plan.shortfallBytes, 4 * gb)
-        XCTAssertEqual(plan.findings.map(\.path), ["/b", "/d"], "largest safe findings first, review items never")
+        XCTAssertEqual(plan.findings.map(\.path), ["/old", "/newer"])
         XCTAssertTrue(plan.coverable)
+
+        var request = CleanRequest()
+        request.needBytes = 5 * gb
+        request.allowReview = true
+        let results = Cleaner.clean(findings, request, options: Options())
+        XCTAssertEqual(results.map(\.path), ["/old", "/newer", "/unknown"])
+        XCTAssertEqual(CleanReport(results: results).freedBytes, 0, "dry runs free nothing")
     }
 
     func testKeyedCacheKeepsNewestKeys() throws {
@@ -707,23 +715,6 @@ final class DevDiskTests: XCTestCase {
         let kept = try Claims.finish(owner: "a", apply: true, options: o, store: store, selection: .all)
         XCTAssertEqual(Set(kept.filter { $0.outcome == "kept" }.map(\.path)), [covered, excluded, working, race])
         XCTAssertEqual(Set(Claims.live(store).flatMap(\.paths)), [covered, excluded, working, race])
-    }
-
-    func testSweepAgentRunsSweepApply() {
-        let plist = SweepCommand.agentPlist(program: "/opt/homebrew/bin/devdisk", every: 3600, log: "/tmp/x.log")
-        XCTAssertNotNil(try? PropertyListSerialization.propertyList(from: Data(plist.utf8), format: nil))
-        XCTAssertTrue(plist.contains("<string>sweep</string><string>--apply</string>"))
-        XCTAssertTrue(plist.contains("<integer>3600</integer>"))
-    }
-
-    func testSweepRemovesTheSafeTierOnlyNearTheFloor() {
-        let gb: Int64 = 1 << 30
-        XCTAssertTrue(SweepCommand.lowOnSpace(free: 21 * gb, floor: 20 * gb, margin: 15 * gb),
-                      "21 GB free with a 20 GB floor: clean before a build is refused")
-        XCTAssertTrue(SweepCommand.lowOnSpace(free: 34 * gb, floor: 20 * gb, margin: 15 * gb))
-        XCTAssertFalse(SweepCommand.lowOnSpace(free: 35 * gb, floor: 20 * gb, margin: 15 * gb), "caches stay warm while there is room")
-        XCTAssertFalse(SweepCommand.lowOnSpace(free: 400 * gb, floor: 20 * gb, margin: 15 * gb))
-        XCTAssertTrue(SweepCommand.usage.contains("devdisk clean --all-safe --apply"), "the sweep removes exactly the safe tier")
     }
 
     func testNodeModulesWithoutALockfileNeedsReview() throws {

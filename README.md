@@ -28,25 +28,24 @@ devdisk scan                   # what is using space, by category and tier
 devdisk scan --category tmp --category xcode --json
 devdisk clean --all-safe       # dry run of everything in the safe tier
 devdisk clean --all-safe --apply
+devdisk clean --need 4G --apply --json  # oldest safe findings first, enough to cover 4 GB
 devdisk clean --path /private/tmp/old-review-clone --allow-review --apply
 devdisk status --need 4G       # room for a job writing 4 GB above pressroom's floor? if not, what to clean
 devdisk where ~ --min-size 3G  # size tree that opens every folder over 3 GB, rule or no rule
 devdisk hidden                 # in use on the volume minus everything readable: root-only space, Spotlight
 devdisk claim <path> --kind build   # mark what this session created; `devdisk finish --all --apply` removes it
 devdisk release <path>         # give up one claimed worktree now; its builds leave pressroom's lanes
-devdisk sweep                  # pressroom prune, plus the safe tier when free space nears the floor; dry run
 devdisk guide                  # conventions to paste into AGENTS.md / CLAUDE.md
 ```
 
-### Keeping room without a person
+### Freeing space when work needs it
 
-`devdisk sweep --install` runs `devdisk sweep --apply` every 15 minutes from a LaunchAgent
-(`works.luff.devdisk-sweep`, log in `~/Library/Logs/devdisk-sweep.log`). Each run prunes
-pressroom's build lanes and then, only if free space is below the floor plus a margin
-(pressroom's `disk_floor_gb`, else 20 GB, plus `--margin` or `$DEVDISK_SWEEP_MARGIN`, default
-15 GB), removes the safe tier: exactly what `devdisk clean --all-safe --apply` removes, which is
-regenerable, idle, and never claimed or excluded. Above that line caches stay warm. It runs
-outside any agent, so a build never has to wait for someone to approve a cleanup.
+Set `cleaner = /absolute/path/to/devdisk` in `~/.pressroom/machine.conf`. When a job
+submitted with `pressroom run --disk-gb 4 -- …` waits for disk, or free space falls below
+the floor, Pressroom asks devdisk to free the shortfall. `devdisk clean --need SIZE`
+selects the oldest safe findings across categories until their measured sizes cover SIZE
+in bytes or units such as `4G`. Use `--apply` to remove them. With `--json`, the report
+includes `freedBytes` and the result for each finding.
 
 `where` and `hidden` answer "what is taking the space" when no rule knows about it. `hidden`
 walks the whole Data volume (a couple of minutes) and compares it with what APFS reports in
@@ -122,6 +121,11 @@ devdisk sim reap            # dry run; add --apply
   deletes unbootable ones and temporary ones (name contains `temp`/`tmp`) unused for `--temp-age` (1d).
 
 ## Protecting work in progress
+
+Disk claims are Pressroom leases. `devdisk claim` requires Pressroom and defaults to
+seven days. Claim the same path again with the same owner and scope to renew it.
+`devdisk finish --apply` handles the owner's unscoped claims. Use `--scope NAME` for
+one scope or `--all` for every scope. Kept paths retain their claims.
 
 A finding is never `safe` while it is in use. After every scan devdisk checks the running
 processes and demotes a finding to `review` when:

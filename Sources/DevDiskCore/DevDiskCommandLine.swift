@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.9.2"
+    public static let version = "0.10.0"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
@@ -20,8 +20,6 @@ public enum DevDiskCommandLine {
       devdisk claim <path>... [--kind build|scratch|worktree]   mark what this session created
       devdisk release <path>...               give up claimed paths now (a finished worktree)
       devdisk finish [--scope NAME | --all] [--apply]   remove what this session claimed; see `devdisk claim help`
-      devdisk sweep [--apply] [--install | --uninstall]   prune pressroom lanes, and below floor+15G remove the safe tier;
-                                              --install runs it every 15 minutes from a LaunchAgent
       devdisk guide                           conventions for coding agents (paste into AGENTS.md)
 
     FILTERS (scan and clean)
@@ -38,6 +36,7 @@ public enum DevDiskCommandLine {
     SELECTION (clean)
       --category <name>     every safe finding in the category
       --all-safe            every safe finding in every category
+      --need <size>         oldest safe findings across categories until they cover the size
       --path <path>         one specific finding, exactly as scan printed it
       --allow-review        also remove review-tier findings that were selected
       --apply               actually remove; without it nothing is touched
@@ -59,7 +58,6 @@ public enum DevDiskCommandLine {
         if ["claim", "claims", "unclaim", "finish", "release"].contains(command) {
             return ClaimCommand.run(command, Array(arguments.dropFirst()))
         }
-        if command == "sweep" { return SweepCommand.run(Array(arguments.dropFirst())) }
         var args = Array(arguments.dropFirst())
         var options = Options()
         var request = CleanRequest()
@@ -165,9 +163,16 @@ public enum DevDiskCommandLine {
             let report = Scanner.scan(options)
             if json { emit(report) } else { printScan(report, top: top) }
         case "clean":
+            if let need {
+                guard categories.isEmpty, request.paths.isEmpty, !request.allowReview, !allSafe else {
+                    return fail("clean --need selects safe findings across all categories")
+                }
+                request.needBytes = need
+                allSafe = true
+            }
             if allSafe { categories = Set(Category.allCases) }
             guard !categories.isEmpty || !request.paths.isEmpty else {
-                return fail("clean needs --category, --path or --all-safe")
+                return fail("clean needs --category, --path, --all-safe or --need")
             }
             request.categories = categories
             // Paths can belong to any category, so only narrow the scan when none were named.
@@ -175,7 +180,12 @@ public enum DevDiskCommandLine {
             options.minBytes = min(options.minBytes, request.paths.isEmpty ? options.minBytes : 0)
             let before = VolumeStatus.read()
             let results = Cleaner.clean(Scanner.scan(options).findings, request, options: options)
-            if json { emit(results) } else { printClean(results, apply: request.apply, before: before) }
+            if json {
+                if request.needBytes != nil { emit(CleanReport(results: results)) }
+                else { emit(results) }
+            } else {
+                printClean(results, apply: request.apply, before: before)
+            }
             if results.contains(where: { $0.outcome == "failed" }) { return 1 }
         default:
             return fail("unknown command \(command); run `devdisk help`")
