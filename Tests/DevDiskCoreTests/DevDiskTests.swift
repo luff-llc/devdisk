@@ -162,7 +162,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testPickReusesPoolBeforeCreating() {
-        var limits = SimLimits(memoryBytes: 64 << 30)
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
         limits.poolMax = 2
         let now = Date()
         let pick = { (devices: [SimDevice], leases: [Lease]) in
@@ -187,7 +187,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testBootRefusedOverLimits() {
-        var limits = SimLimits(memoryBytes: 64 << 30)
+        var limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
         XCTAssertEqual(limits.maxBooted, 2)
         limits.minFreePercent = 20
         let booted = [device("a", "U1", state: "Booted"), device("b", "U2", state: "Booted")]
@@ -197,7 +197,7 @@ final class DevDiskTests: XCTestCase {
     }
 
     func testReapPlan() {
-        let limits = SimLimits(memoryBytes: 64 << 30)
+        let limits = SimLimits(memoryBytes: 64 << 30, environment: [:])
         let devices = [
             device("iPhone 18 Pro", "IDLE", state: "Booted"),
             device("devdisk-iPhone-18-Pro-1", "LEASED", state: "Booted"),
@@ -671,6 +671,16 @@ final class DevDiskTests: XCTestCase {
         XCTAssertNotNil(try? PropertyListSerialization.propertyList(from: Data(plist.utf8), format: nil))
         XCTAssertTrue(plist.contains("<string>sweep</string><string>--apply</string>"))
         XCTAssertTrue(plist.contains("<integer>3600</integer>"))
+    }
+
+    func testSweepRemovesTheSafeTierOnlyNearTheFloor() {
+        let gb: Int64 = 1 << 30
+        XCTAssertTrue(SweepCommand.lowOnSpace(free: 21 * gb, floor: 20 * gb, margin: 15 * gb),
+                      "21 GB free with a 20 GB floor: clean before a build is refused")
+        XCTAssertTrue(SweepCommand.lowOnSpace(free: 34 * gb, floor: 20 * gb, margin: 15 * gb))
+        XCTAssertFalse(SweepCommand.lowOnSpace(free: 35 * gb, floor: 20 * gb, margin: 15 * gb), "caches stay warm while there is room")
+        XCTAssertFalse(SweepCommand.lowOnSpace(free: 400 * gb, floor: 20 * gb, margin: 15 * gb))
+        XCTAssertTrue(SweepCommand.usage.contains("devdisk clean --all-safe --apply"), "the sweep removes exactly the safe tier")
     }
 
     func testNodeModulesWithoutALockfileNeedsReview() throws {
