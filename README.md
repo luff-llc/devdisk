@@ -34,9 +34,19 @@ devdisk where ~ --min-size 3G  # size tree that opens every folder over 3 GB, ru
 devdisk hidden                 # in use on the volume minus everything readable: root-only space, Spotlight
 devdisk claim <path> --kind build   # mark what this session created; `devdisk finish --all --apply` removes it
 devdisk release <path>         # give up one claimed worktree now; its builds leave pressroom's lanes
-devdisk sweep                  # what `pressroom prune` would take from the build lanes; --install runs it hourly
+devdisk sweep                  # pressroom prune, plus the safe tier when free space nears the floor; dry run
 devdisk guide                  # conventions to paste into AGENTS.md / CLAUDE.md
 ```
+
+### Keeping room without a person
+
+`devdisk sweep --install` runs `devdisk sweep --apply` every 15 minutes from a LaunchAgent
+(`works.luff.devdisk-sweep`, log in `~/Library/Logs/devdisk-sweep.log`). Each run prunes
+pressroom's build lanes and then, only if free space is below the floor plus a margin
+(pressroom's `disk_floor_gb`, else 20 GB, plus `--margin` or `$DEVDISK_SWEEP_MARGIN`, default
+15 GB), removes the safe tier: exactly what `devdisk clean --all-safe --apply` removes, which is
+regenerable, idle, and never claimed or excluded. Above that line caches stay warm. It runs
+outside any agent, so a build never has to wait for someone to approve a cleanup.
 
 `where` and `hidden` answer "what is taking the space" when no rule knows about it. `hidden`
 walks the whole Data volume (a couple of minutes) and compares it with what APFS reports in

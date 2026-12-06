@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.9.0"
+    public static let version = "0.9.1"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
@@ -20,8 +20,8 @@ public enum DevDiskCommandLine {
       devdisk claim <path>... [--kind build|scratch|worktree]   mark what this session created
       devdisk release <path>...               give up claimed paths now (a finished worktree)
       devdisk finish [--scope NAME | --all] [--apply]   remove what this session claimed; see `devdisk claim help`
-      devdisk sweep [--apply] [--install | --uninstall]   prune pressroom lanes of builds nothing needs;
-                                              --install runs it hourly from a LaunchAgent
+      devdisk sweep [--apply] [--install | --uninstall]   prune pressroom lanes, and below floor+15G remove the safe tier;
+                                              --install runs it every 15 minutes from a LaunchAgent
       devdisk guide                           conventions for coding agents (paste into AGENTS.md)
 
     FILTERS (scan and clean)
