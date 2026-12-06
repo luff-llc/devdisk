@@ -1013,6 +1013,50 @@ final class DevDiskTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: wt))
     }
 
+    func testCheckoutsAnAppPinsAreNeverRemoved() throws {
+        var o = try options([.tmp])
+        let store = try claimStore(o)
+        let pinned = try make("home/projects/colophon-wt/fawn-39a42a48")
+        let linked = try make("home/projects/colophon-wt/linked")
+        try make("home/projects/colophon-wt/linked/sdk/apple")
+        let loose = try make("home/projects/colophon-wt/loose")
+        let app = try make("home/projects/fawn")
+        try fm.createDirectory(atPath: app + "/packages", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: app + "/packages/ColophonSDK", withDestinationPath: linked + "/sdk/apple")
+        try """
+        [colophon]
+        # The local checkout used offline. COLOPHON_SDK_CHECKOUT overrides it.
+        checkout = "~/projects/colophon-wt/fawn-39a42a48"
+
+        [colophon.apple]
+        link = "packages/ColophonSDK"
+        """.write(toFile: app + "/pins.toml", atomically: true, encoding: .utf8)
+        let pins = Pins.load(o, environment: ["SUITE_JOIN_CHECKOUT": base.appendingPathComponent("elsewhere").path])
+        XCTAssertEqual(pins.pinnedBy(pinned + "/sdk"), "fawn/pins.toml", "under a pinned checkout")
+        XCTAssertEqual(pins.pinnedBy(linked), "fawn/pins.toml", "holds what a link points at")
+        XCTAssertEqual(pins.pinnedBy(base.appendingPathComponent("elsewhere/x").path), "$SUITE_JOIN_CHECKOUT")
+        XCTAssertNil(pins.pinnedBy(loose))
+
+        // A session claimed all three; at its end the pinned two stay, unclaimed.
+        o.pins = pins
+        _ = try Claims.claim([pinned, linked, loose], kind: .scratch, holder: "devdisk:s", ttl: 3600, store: store)
+        let results = try Claims.finish(owner: "s", apply: true, options: o, store: store, selection: .all)
+        let by = Dictionary(uniqueKeysWithValues: results.map { ($0.path, $0) })
+        XCTAssertEqual(by[pinned]?.outcome, "kept")
+        XCTAssertEqual(by[pinned]?.detail, "pinned by fawn/pins.toml; the claim ended")
+        XCTAssertEqual(by[linked]?.outcome, "kept")
+        XCTAssertEqual(by[loose]?.outcome, "removed")
+        XCTAssertTrue(fm.fileExists(atPath: pinned) && fm.fileExists(atPath: linked))
+        XCTAssertTrue(Claims.live(store).isEmpty, "the claims ended")
+
+        // A scan offers nothing pinned.
+        o.pressroom = store.live()
+        let found = Protection.apply([Finding(category: .worktrees, path: linked, tier: .safe, reason: "", action: .delete)],
+                                     o, activity: Activity())
+        XCTAssertEqual(found.first?.tier, .info)
+        XCTAssertEqual(found.first?.reason, "kept: pinned by fawn/pins.toml")
+    }
+
     func testWhereOpensLargeFoldersAndHiddenCollapses() throws {
         try make("home/projects/big/a", file: "x.bin")
         try make("home/projects/big/b", file: "y.bin")

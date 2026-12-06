@@ -79,6 +79,8 @@ public struct Options: Sendable {
     public var activity: Activity?
     /// Pressroom's live leases. nil reads its lease files; tests pass a fixed set.
     public var pressroom: PressroomLeases?
+    /// The checkouts apps' pins.toml files name; read from the project roots when nil.
+    public var pins: Pins?
     /// Shared download caches count as safe only after this many idle days.
     public var cacheDays = 30
     /// Where measured sizes are remembered between runs; nil measures everything every time.

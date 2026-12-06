@@ -134,8 +134,15 @@ enum Protection {
     static func apply(_ findings: [Finding], _ o: Options, activity: Activity) -> [Finding] {
         let index = InUseIndex(activity)
         let leases = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home), now: o.now)
+        let pins = o.pins ?? Pins.load(o)
         return findings.map { finding in
             var finding = finding
+            if let by = pins.pinnedBy(finding.path) {
+                finding.tier = .info
+                finding.action = .none
+                finding.reason = "kept: pinned by \(by)"
+                return finding
+            }
             if let lease = leases.covering(finding.path) {
                 finding.tier = .info
                 finding.action = .none
