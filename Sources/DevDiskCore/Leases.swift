@@ -1,33 +1,27 @@
 import Foundation
 
-/// A claim by one owner (an agent session, a task) on a resource devdisk manages.
-/// The owner string is opaque to devdisk; a coordinator can use it
-/// to reach whoever holds a resource instead of guessing whether it is still in use.
+/// A simulator lease held by one agent session or task.
 public struct Lease: Codable, Equatable, Sendable {
     public var owner: String
-    /// `simulator` today; paths and worktrees can use the same store later.
-    public var kind: String
+    public enum Kind: String, Codable, Sendable { case simulator }
+    public var kind: Kind
     /// The simulator UDID.
     public var id: String
     public var createdAt: Date
     public var expiresAt: Date
-    /// For claims: the part of the session that made it (`--scope`), so a subagent that
-    /// shares its parent's session id finishes only its own.
-    public var scope: String?
     /// For simulators: this lease's own id, so one owner can hold several and give up one.
     public var lease: String?
     /// For simulators: when devdisk last saw the simulator in use (an app or a test running in
     /// it, or a tool on the Mac naming it), or the owner renewed. Idle release counts from here.
     public var lastActiveAt: Date?
 
-    public init(owner: String, kind: String, id: String, createdAt: Date, expiresAt: Date, scope: String? = nil,
+    public init(owner: String, kind: Kind, id: String, createdAt: Date, expiresAt: Date,
                 lease: String? = nil, lastActiveAt: Date? = nil) {
         self.owner = owner
         self.kind = kind
         self.id = id
         self.createdAt = createdAt
         self.expiresAt = expiresAt
-        self.scope = scope
         self.lease = lease
         self.lastActiveAt = lastActiveAt
     }

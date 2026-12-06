@@ -134,19 +134,12 @@ enum Protection {
     static func apply(_ findings: [Finding], _ o: Options, activity: Activity) -> [Finding] {
         let index = InUseIndex(activity)
         let leases = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home), now: o.now)
-        let claims = Claims.live(LeaseStore(home: o.home), now: o.now)
         return findings.map { finding in
             var finding = finding
-            if let claim = Claims.covering(finding.path, claims: claims) {
-                finding.tier = .info
-                finding.action = .none
-                finding.reason = "claimed by \(claim.owner) until \(ISO8601DateFormatter().string(from: claim.expiresAt)); its owner removes it with `devdisk finish`"
-                return finding
-            }
             if let lease = leases.covering(finding.path) {
                 finding.tier = .info
                 finding.action = .none
-                finding.reason = "leased by \(lease.holder) through pressroom (\(lease.kind)); a job is using it"
+                finding.reason = "leased by \(lease.holder) through pressroom (\(lease.kind))"
                 return finding
             }
             if finding.tier == .safe, let reason = leases.refusal(finding.path) {

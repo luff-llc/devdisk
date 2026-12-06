@@ -73,7 +73,7 @@ public enum SimPlanner {
     }
 
     public static func active(_ leases: [Lease], now: Date) -> [Lease] {
-        leases.filter { $0.kind == "simulator" && $0.expiresAt > now }
+        leases.filter { $0.kind == .simulator && $0.expiresAt > now }
     }
 
     public static func pick(devices: [SimDevice], leases: [Lease], owner: String, deviceType: String,
@@ -177,7 +177,7 @@ public enum SimPlanner {
 
     /// Marks the live simulator leases whose device is in use now.
     public static func observe(_ leases: inout [Lease], inUse: Set<String>, now: Date) {
-        for i in leases.indices where leases[i].kind == "simulator" && leases[i].expiresAt > now && inUse.contains(leases[i].id) {
+        for i in leases.indices where leases[i].kind == .simulator && leases[i].expiresAt > now && inUse.contains(leases[i].id) {
             leases[i].lastActiveAt = now
         }
     }

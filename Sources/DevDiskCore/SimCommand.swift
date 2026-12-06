@@ -240,8 +240,8 @@ enum SimCommand {
                 }
                 let expires = now.addingTimeInterval(limits.leaseTTL)
                 let id = Lease.newSimulatorID()
-                leases.removeAll { $0.kind == "simulator" && $0.id == device.udid }
-                leases.append(Lease(owner: owner, kind: "simulator", id: device.udid, createdAt: now, expiresAt: expires,
+                leases.removeAll { $0.kind == .simulator && $0.id == device.udid }
+                leases.append(Lease(owner: owner, kind: .simulator, id: device.udid, createdAt: now, expiresAt: expires,
                                     lease: id, lastActiveAt: now))
                 return .success(Acquired(lease: id, udid: device.udid, name: device.name, owner: owner, booted: device.isBooted,
                                          created: created, expiresAt: expires, releasedIdle: released))
@@ -277,9 +277,9 @@ enum SimCommand {
             let count: Int = store.mutate { leases in
                 var n = 0
                 for i in leases.indices where leases[i].expiresAt > now
-                    && (leaseID.map { leases[i].kind == "simulator" && leases[i].leaseID == $0 } ?? (leases[i].owner == owner)) {
+                    && (leaseID.map { leases[i].kind == .simulator && leases[i].leaseID == $0 } ?? (leases[i].owner == owner)) {
                     leases[i].expiresAt = now.addingTimeInterval(limits.leaseTTL)
-                    if leases[i].kind == "simulator" { leases[i].lastActiveAt = now }
+                    if leases[i].kind == .simulator { leases[i].lastActiveAt = now }
                     n += 1
                 }
                 return n
@@ -290,7 +290,7 @@ enum SimCommand {
         case "release":
             guard leaseID != nil || udid != nil || owner != nil else { return fail("release needs --lease, --udid or --owner") }
             let outcome: Result<[Lease], Refusal> = store.mutate { leases in
-                let sims = leases.filter { $0.kind == "simulator" }
+                let sims = leases.filter { $0.kind == .simulator }
                 let match: [Lease]
                 if let leaseID {
                     match = sims.filter { $0.leaseID == leaseID }

@@ -9,7 +9,8 @@ enum Shell {
     /// Runs a tool and returns its stdout. Never throws: a missing tool yields status 127.
     @discardableResult
     /// A tool that outlives `timeout` seconds is terminated and reported with status -1.
-    static func run(_ executable: String, _ arguments: [String], cwd: String? = nil, timeout: Double = 900) -> ShellResult {
+    static func run(_ executable: String, _ arguments: [String], cwd: String? = nil, timeout: Double = 900,
+                    environment: [String: String]? = nil, includeStderr: Bool = false) -> ShellResult {
         let started = Date()
         let process = Process()
         if executable.hasPrefix("/") {
@@ -20,9 +21,10 @@ enum Shell {
             process.arguments = [executable] + arguments
         }
         if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+        if let environment { process.environment = environment }
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
+        process.standardError = includeStderr ? pipe : FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { return ShellResult(status: 127, output: "") }
         let timedOut = Flag()
