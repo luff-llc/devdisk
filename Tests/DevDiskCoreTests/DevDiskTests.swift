@@ -1154,6 +1154,32 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(report.findings.first { $0.path == notes }?.tier, .review)
     }
 
+    /// A cache claim inside a discovered root keeps its own rules: an entry quiet past its
+    /// keep-days goes even while a sibling is fresh and CI stays busy around it.
+    func testCacheEntriesIgnoreTheRootWideGuard() throws {
+        var o = try options([.caches, .worktrees])
+        let home = o.home.path
+        let leases = home + "/.pressroom/leases"
+        try fm.createDirectory(atPath: leases, withIntermediateDirectories: true)
+        let quiet = try make("home/luff-ci/wt/colophon-old", daysOld: 4)
+        let fresh = try make("home/luff-ci/wt/colophon-new")
+        try make("home/luff-ci/cargo-target")
+        try #"{"version":"pressroom.lease/1","id":"c1","holder":"devdisk:luff-ci-runner#keep=3","kind":"cache","mode":"in-use","paths":["\#(home)/luff-ci/wt"],"created":1,"expires":\#(UInt64(Date().timeIntervalSince1970 + 86400))}"#
+            .write(toFile: leases + "/c1.json", atomically: true, encoding: .utf8)
+        o.scratchRoots = [URL(fileURLWithPath: home + "/luff-ci")]
+        o.roots += o.scratchRoots
+        o.activity = Activity(openFiles: [])
+        var report = Scanner.scan(o)
+        let entry = report.findings.first { $0.path == quiet && $0.category == .caches }
+        XCTAssertEqual(entry?.tier, .safe, entry?.reason ?? "missing")
+        XCTAssertEqual(report.findings.first { $0.path == fresh && $0.category == .caches }?.tier, .info)
+
+        // Its own open file still keeps it.
+        o.activity = Activity(openFiles: [quiet + "/data.bin"])
+        report = Scanner.scan(o)
+        XCTAssertEqual(report.findings.first { $0.path == quiet && $0.category == .caches }?.tier, .review)
+    }
+
     func testCheckoutsAnAppPinsAreNeverRemoved() throws {
         var o = try options([.tmp])
         let store = try claimStore(o)

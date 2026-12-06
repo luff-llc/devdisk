@@ -163,7 +163,7 @@ enum Protection {
         let index = InUseIndex(activity)
         let leases = o.pressroom ?? PressroomLeases.load(from: PressroomLeases.folder(home: o.home), now: o.now)
         let pins = o.pins ?? Pins.load(o)
-        let guards = RootGuards(o, activity: activity, index: index)
+        let guards = RootGuards(o, activity: activity, index: index, leases: leases)
         return findings.map { finding in
             var finding = finding
             if let why = guards.installed(finding.path) {
@@ -296,13 +296,22 @@ struct RootGuards {
     var programs: [String] = []
     var roots: [String] = []
 
-    init(_ o: Options, activity: Activity, index: Protection.InUseIndex) {
+    /// Folders under a live cache claim. Their children are judged one by one (their own use,
+    /// their own open files), so the root-wide guard leaves them, and any root holding one, alone.
+    var cacheFolders: [String] = []
+    /// Open files of this user's processes; nil when they could not be read.
+    var open: [String]?
+
+    init(_ o: Options, activity: Activity, index: Protection.InUseIndex, leases: PressroomLeases) {
         roots = o.scratchRoots.map(\.path)
         guard !roots.isEmpty else { return }
         programs = (activity.executables + activity.scheduled).filter { path in roots.contains { Files.contains($0, path) } }
-        var open: [String]?
+        cacheFolders = leases.leases.filter { Claims.keepDays(of: $0) != nil }.map { $0.paths[0] }
+        open = activity.openFiles ?? Activity.readOpenFiles()
         let since = o.now.addingTimeInterval(-Self.busyHours * 3600)
         for root in roots {
+            // A root holding a cache claim (~/luff-ci, ~/actions-runner) has its entries judged on their own.
+            if cacheFolders.contains(where: { Files.contains(root, $0) }) { continue }
             if index.working.contains(root) { busyRoots[root] = "a running process is working in \(root)"; continue }
             if let child = Files.children(root).first(where: { child in
                 (Files.newest(child, depth: 1) ?? .distantFuture) > since
@@ -310,12 +319,11 @@ struct RootGuards {
                 busyRoots[root] = "\(child) changed within \(Int(Self.busyHours)) hours, so \(root) is in use"
                 continue
             }
-            if open == nil { open = activity.openFiles ?? Activity.readOpenFiles() ?? [] }
-            if activity.openFiles == nil, open?.isEmpty ?? true {
+            guard let open else {
                 busyRoots[root] = "open files could not be read, so \(root) may be in use"
                 continue
             }
-            if let file = open?.first(where: { Files.contains(root, $0) }) {
+            if let file = open.first(where: { Files.contains(root, $0) }) {
                 busyRoots[root] = "a running process holds \(file) open"
             }
         }
@@ -337,7 +345,11 @@ struct RootGuards {
     }
 
     func busy(_ path: String) -> String? {
-        roots.first { Files.contains($0, path) }.flatMap { busyRoots[$0] }
+        guard let root = roots.first(where: { Files.contains($0, path) }) else { return nil }
+        if let reason = busyRoots[root] { return reason }
+        // Judged on its own: something it holds is open (its cwd and job leases are checked elsewhere).
+        guard let open else { return "open files could not be read, so it may be in use" }
+        return open.first { Files.contains(path, $0) }.map { "a running process holds \($0) open" }
     }
 
     static func isGit(_ path: String) -> Bool {
