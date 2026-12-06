@@ -1180,6 +1180,31 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(report.findings.first { $0.path == quiet && $0.category == .caches }?.tier, .review)
     }
 
+    /// The runner's install is kept, but entries of its cache-claimed _work folder still go by
+    /// their own keep-days: the install rule never reaches inside the claim.
+    func testRunnerWorkEntriesStayCacheJudged() throws {
+        var o = try options([.caches, .worktrees])
+        let home = o.home.path
+        let runner = home + "/actions-runner"
+        let leases = home + "/.pressroom/leases"
+        try fm.createDirectory(atPath: leases, withIntermediateDirectories: true)
+        let externals = try make("home/actions-runner/externals", daysOld: 40, file: "node")
+        let stale = try make("home/actions-runner/_work/colophon", daysOld: 5)
+        let fresh = try make("home/actions-runner/_work/taupe")
+        try make("home/actions-runner", file: "runsvc.sh")
+        try #"{"version":"pressroom.lease/1","id":"c1","holder":"devdisk:luff-ci-runner#keep=3","kind":"cache","mode":"in-use","paths":["\#(runner)/_work"],"created":1,"expires":\#(UInt64(Date().timeIntervalSince1970 + 86400))}"#
+            .write(toFile: leases + "/c1.json", atomically: true, encoding: .utf8)
+        o.scratchRoots = [URL(fileURLWithPath: runner)]
+        o.roots += o.scratchRoots
+        o.activity = Activity(commands: ["/bin/bash \(runner)/runsvc.sh"], scheduled: [runner + "/runsvc.sh"], openFiles: [])
+        let report = Scanner.scan(o)
+        func finding(_ path: String) -> Finding? { report.findings.first { $0.path == path && $0.category == .caches } ?? report.findings.first { $0.path == path } }
+        XCTAssertEqual(finding(externals)?.tier, .info)
+        XCTAssertEqual(finding(runner + "/_work")?.tier, .info)
+        XCTAssertEqual(finding(stale)?.tier, .safe, finding(stale)?.reason ?? "missing")
+        XCTAssertEqual(finding(fresh)?.tier, .info)
+    }
+
     func testCheckoutsAnAppPinsAreNeverRemoved() throws {
         var o = try options([.tmp])
         let store = try claimStore(o)
