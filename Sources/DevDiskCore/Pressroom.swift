@@ -155,6 +155,31 @@ extension Rules {
             }
         }
         let tool = pressroomTool()
+        // Pressroom prunes its lanes down to their budgets when disk is short: say how much.
+        var budgets: [String: (gb: Double, copyOf: String?)] = [:]
+        if let tool, let data = Shell.run(tool, ["lanes", "--json", "--no-size"], timeout: 20).output.data(using: .utf8),
+           let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for row in rows {
+                guard let path = row["path"] as? String, let gb = (row["budgetGb"] as? NSNumber)?.doubleValue else { continue }
+                budgets[path] = (gb, gb == 0 ? row["duplicateOf"] as? String : nil)
+            }
+        }
+        let slots = candidates.map(\.path).filter { budgets[($0 as NSString).deletingLastPathComponent] != nil }
+        let slotSizes = budgets.isEmpty ? [:] : Sizer.sizes(slots)
+        var laneTotals: [String: Int64] = [:]
+        for (slot, bytes) in slotSizes { laneTotals[(slot as NSString).deletingLastPathComponent, default: 0] += bytes }
+        func onNeed(_ slot: String) -> String? {
+            let lane = (slot as NSString).deletingLastPathComponent
+            guard let budget = budgets[lane], let total = laneTotals[lane] else { return nil }
+            let name = lane.split(separator: "/").suffix(2).joined(separator: "/")
+            if let copy = budget.copyOf {
+                return "Pressroom prunes its builds on need: a copy of \(copy) (lane \(name), \(formatBytes(total)))"
+            }
+            let over = max(0, total - Int64(budget.gb * Double(1 << 30)))
+            return over > 0
+                ? "Pressroom prunes about \(formatBytes(over)) of lane \(name) on need (\(formatBytes(total)) against its \(Int(budget.gb)) GB budget)"
+                : "lane \(name) is within its \(Int(budget.gb)) GB budget (\(formatBytes(total)))"
+        }
         return parallelMap(candidates) { candidate in
             let age = Files.ageDays(candidate.path, now: o.now, depth: 2)
             // Pressroom decides first: leases and its own grace time.
@@ -162,13 +187,16 @@ extension Rules {
                 let check = Shell.run(tool, ["may-delete", candidate.path], timeout: 10)
                 if check.status != 0 {
                     let why = check.output.split(separator: "\n").first.map(String.init) ?? "pressroom says it must be kept"
-                    return Finding(category: .caches, path: candidate.path, ageDays: age, tier: .info,
-                                   reason: candidate.label + "; " + why, action: .none)
+                    return Finding(category: .caches, path: candidate.path, bytes: slotSizes[candidate.path] ?? 0, ageDays: age,
+                                   tier: .info, reason: (onNeed(candidate.path).map { $0 + "; " } ?? "") + candidate.label + "; " + why,
+                                   action: .none)
                 }
             }
             let idle = (age ?? 0) >= candidate.days
-            return Finding(category: .caches, path: candidate.path, ageDays: age, tier: idle ? .safe : .review,
-                           reason: candidate.label + (idle ? ", untouched for \(age ?? 0) days" : ", used within \(candidate.days) days"),
+            let used = idle ? ", untouched for \(age ?? 0) days" : ", used within \(candidate.days) days"
+            return Finding(category: .caches, path: candidate.path, bytes: slotSizes[candidate.path] ?? 0, ageDays: age,
+                           tier: idle ? .safe : .review,
+                           reason: idle ? candidate.label + used : (onNeed(candidate.path).map { $0 + "; " } ?? "") + candidate.label + used,
                            action: .delete)
         }
     }
