@@ -117,10 +117,12 @@ public enum Scanner {
         if !cut.isEmpty { unfinished.append("sizes") }
         cache?.save(now: o.now)
         var small: [String: Int64] = [:]
+        // Every child of a discovered root is listed, whatever its size, so nothing there goes unexplained.
+        let rootChildren = Set(o.scratchRoots.map(\.path))
         findings = findings.compactMap { finding in
             var finding = finding
             if finding.bytes == 0 { finding.bytes = sizes[finding.path] ?? 0 }
-            if finding.bytes < o.minBytes {
+            if finding.bytes < o.minBytes, !rootChildren.contains((finding.path as NSString).deletingLastPathComponent) {
                 small[finding.category.rawValue, default: 0] += finding.bytes
                 return nil
             }

@@ -1066,18 +1066,43 @@ final class DevDiskTests: XCTestCase {
         for path in [clean, branch, stashed] { try age(path, gitDir: path + "/.git") }
         try age(mirror, gitDir: mirror)
         let notes = try make("home/ci/notes", daysOld: 40)
+        let keys = try make("home/ci/stash-of-keys", daysOld: 40)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: keys)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-40 * 86400)], ofItemAtPath: keys)
         let scratch = try make("home/ci/old-scratch", daysOld: 40)
         try claim("c2", scratch, kind: "scratch", expires: now - 10 * 86400)
 
         o.scratchRoots = found
         o.roots += found
+        o.activity = Activity(openFiles: [])
+        o.minBytes = 1 << 30
+
+        // Fresh work in ~/ci (the live claim, the recent clone) keeps all of it out of safe.
+        let busy = Scanner.scan(o)
+        let held = busy.findings.first { $0.path == clean }
+        XCTAssertEqual(held?.tier, .review)
+        XCTAssertTrue(held?.reason.contains("changed within 24 hours") ?? false, held?.reason ?? "missing")
+        XCTAssertEqual(busy.findings.first { $0.path == scratch }?.tier, .review)
+
+        // Once nothing there is fresh, a process working in it still does.
+        let old = Date().addingTimeInterval(-40 * 86400)
+        try age(recent, gitDir: recent + "/.git")
+        for item in [live] + Files.children(live) { try fm.setAttributes([.modificationDate: old], ofItemAtPath: item) }
+        o.activity = Activity(workingDirectories: [notes], openFiles: [])
+        XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == clean }?.tier, .review)
+        o.activity = Activity(openFiles: [notes + "/data.bin"])
+        XCTAssertEqual(Scanner.scan(o).findings.first { $0.path == clean }?.tier, .review)
+
+        o.activity = Activity(openFiles: [])
         let report = Scanner.scan(o)
         func finding(_ path: String) -> Finding? { report.findings.first { $0.path == path } }
+        // Every child of a discovered root is listed, whatever its size.
+        XCTAssertNotNil(finding(notes))
+        XCTAssertEqual(finding(keys)?.tier, .info)
         XCTAssertEqual(finding(clean)?.tier, .safe, finding(clean)?.reason ?? "missing")
         XCTAssertEqual(finding(branch)?.tier, .review)
         XCTAssertEqual(finding(branch)?.reason, "plain clone has branches with unpushed commits")
         XCTAssertEqual(finding(stashed)?.reason, "plain clone has stashes")
-        XCTAssertEqual(finding(recent)?.tier, .review)
         XCTAssertEqual(finding(mirror)?.tier, .review, finding(mirror)?.reason ?? "missing")
         XCTAssertEqual(finding(notes)?.tier, .review)
         XCTAssertEqual(finding(scratch)?.tier, .safe, finding(scratch)?.reason ?? "missing")
@@ -1094,6 +1119,39 @@ final class DevDiskTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: clean))
         XCTAssertEqual(results.first { $0.path == scratch }?.outcome, "removed")
         XCTAssertFalse(fm.fileExists(atPath: scratch))
+    }
+
+    /// A tool installed in a discovered root (a CI runner) is never offered, not even for review.
+    func testInstalledToolInADiscoveredRootIsKept() throws {
+        var o = try options([.worktrees])
+        let runner = o.home.path + "/actions-runner"
+        let bin = try make("home/actions-runner/bin", daysOld: 40, file: "Runner.Listener")
+        let externals = try make("home/actions-runner/externals", daysOld: 40, file: "node")
+        let diag = try make("home/actions-runner/_diag", daysOld: 40)
+        try make("home/actions-runner", daysOld: 40, file: "runsvc.sh")
+        let old = Date().addingTimeInterval(-40 * 86400)
+        try fm.setAttributes([.modificationDate: old], ofItemAtPath: runner)
+        let loose = try make("home/ci/pressroom-rel", daysOld: 40, file: "pressroom")
+        let notes = try make("home/ci/notes", daysOld: 40)
+        o.scratchRoots = [URL(fileURLWithPath: runner), URL(fileURLWithPath: o.home.path + "/ci")]
+        o.roots += o.scratchRoots
+        o.minBytes = 1 << 30
+        for activity in [Activity(commands: ["/bin/bash \(runner)/runsvc.sh", "\(bin)/Runner.Listener run"], openFiles: []),
+                         Activity(scheduled: [runner + "/runsvc.sh"], openFiles: [])] {
+            o.activity = activity
+            let report = Scanner.scan(o)
+            for path in [externals, diag] {
+                let finding = report.findings.first { $0.path == path }
+                XCTAssertEqual(finding?.tier, .info, path)
+                XCTAssertTrue(finding?.reason.hasPrefix("kept: part of the tool installed in") ?? false, finding?.reason ?? path)
+            }
+            XCTAssertEqual(report.findings.first { $0.path == bin }?.tier, .info)
+        }
+        // A program running from one folder keeps that folder, not its neighbours.
+        o.activity = Activity(commands: ["\(loose)/pressroom daemon"], openFiles: [])
+        let report = Scanner.scan(o)
+        XCTAssertEqual(report.findings.first { $0.path == loose }?.tier, .info)
+        XCTAssertEqual(report.findings.first { $0.path == notes }?.tier, .review)
     }
 
     func testCheckoutsAnAppPinsAreNeverRemoved() throws {

@@ -113,8 +113,18 @@ extension Rules {
 
     /// Scratch: review with its size and age, unless a claim of kind scratch or cache that named
     /// it, or a folder holding it, has expired and nothing changed in it since.
+    /// Folder names that hold keys or credentials by convention.
+    static let privateNames: Set<String> = ["keys", "secrets", "credentials", ".ssh", ".gnupg", "certs", "private"]
+
     static func folder(_ path: String, expired: [PressroomLeases.Lease], _ o: Options) -> Finding {
         let age = Files.ageDays(path, now: o.now, depth: 2)
+        // Shut to everyone else, or named for keys: it may hold the only copy of a key.
+        let mode = ((try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? Int) ?? 0
+        if mode & 0o077 == 0 || privateNames.contains((path as NSString).lastPathComponent.lowercased()) {
+            return Finding(category: .worktrees, path: path, ageDays: age, tier: .info,
+                           reason: "kept: private folder (others have no access, or named for keys); never offered",
+                           action: .none)
+        }
         let key = PressroomLeases.pathKey(path)
         if let claim = expired.first(where: { Files.contains(PressroomLeases.pathKey($0.paths[0]), key) }),
            let modified = Files.newest(path, depth: 2), modified.timeIntervalSince1970 < Double(claim.expires) {

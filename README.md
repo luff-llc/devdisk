@@ -87,7 +87,11 @@ work trees Pressroom's lane builds came from (`~/ci`, `~/luff-ci/wt`). Under tho
 clones are judged like worktrees (safe only when clean or pushed, with no stash, no unpushed
 branch and 14 days idle), bare repositories nothing uses are offered for review after 30
 idle days, and folders that are not git are review, or safe when an expired scratch or cache
-claim named them and they have not changed since. `--root` or `DEVDISK_ROOTS=a:b` replaces
+claim named them and they have not changed since. Every child of such a root is listed whatever its size. Nothing in one
+is safe while a child or loose file there changed within 24 hours, or a process works in it or
+holds a file in it open. A folder a running program or LaunchAgent runs from, the folders of a
+tool installed in the root (a CI runner), and private folders (mode 700, or named `keys` and
+the like) are kept and never offered. `--root` or `DEVDISK_ROOTS=a:b` replaces
 all of this.
 
 ## Simulators
