@@ -8,6 +8,37 @@ extension Rules {
     /// Agent session scratchpads become safe once the session has been idle this long.
     static let scratchpadDays = 7
     private static let evidenceFolders: Set<String> = ["reviews", "results", "runs"]
+    /// A review folder becomes safe this many days after its date (from its name) or its last change.
+    static let reviewDays = 14
+    /// Build output in a repository nobody has worked in for this many days is safe.
+    static let idleRepoDays = 14
+
+    /// Days since anyone worked in the git repository at `project`: the newer of its index and its
+    /// HEAD commit. Nil when it is not a repository or the check fails, which counts as in use.
+    static func repoIdleDays(_ project: String, now: Date) -> Int? {
+        let git = project + "/.git"
+        let gitdir: String
+        if isDirectory(git) { gitdir = git }
+        else if let text = try? String(contentsOfFile: git, encoding: .utf8), text.hasPrefix("gitdir: ") {
+            let named = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
+            gitdir = named.hasPrefix("/") ? named : ((project + "/" + named) as NSString).standardizingPath
+        } else { return nil }
+        let commit = Shell.run("git", ["-C", project, "log", "-1", "--format=%ct"], timeout: 20)
+        guard commit.status == 0, let seconds = TimeInterval(commit.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return nil }
+        let newest = [Date(timeIntervalSince1970: seconds), Files.modified(gitdir + "/index")].compactMap { $0 }.max()!
+        return max(0, Int(now.timeIntervalSince(newest) / 86400))
+    }
+
+    /// Days since the date a folder's name starts with (`2026-11-04-...`), or nil.
+    static func nameAgeDays(_ name: String, now: Date) -> Int? {
+        guard name.count >= 10 else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let date = formatter.date(from: String(name.prefix(10))) else { return nil }
+        return max(0, Int(now.timeIntervalSince(date) / 86400))
+    }
 
     // MARK: Output folders with releases and reviews
 
@@ -23,6 +54,8 @@ extension Rules {
             category: .artifacts, path: path, ageDays: Files.ageDays(path, now: o.now), tier: .info,
             reason: "output folder, listed part by part; release receipts and logs are never offered", action: .none)]
         let covered = Set(archives + derived)
+        let idle = repoIdleDays((path as NSString).deletingLastPathComponent, now: o.now)
+        let repoIdle = (idle ?? 0) >= idleRepoDays
         for child in Files.children(path) where isDirectory(child) && !Files.isSymlink(child) {
             let name = (child as NSString).lastPathComponent
             let age = Files.ageDays(child, now: o.now)
@@ -34,15 +67,30 @@ extension Rules {
                 findings.append(Finding(category: .artifacts, path: child, ageDays: age, tier: .info,
                                         reason: "\(name) folder, listed one entry at a time", action: .none))
                 for entry in Files.children(child) where isDirectory(entry) && !Files.isSymlink(entry) && !covered.contains(entry) {
-                    let entryAge = Files.ageDays(entry, now: o.now)
+                    let entryName = (entry as NSString).lastPathComponent
+                    var entryAge = Files.ageDays(entry, now: o.now)
+                    let what = "one \(name.dropLast()) folder"
+                    if name == "reviews" {
+                        // A review folder is evidence for this many days after its date or its last change, whichever is older.
+                        if let dated = nameAgeDays(entryName, now: o.now) { entryAge = max(entryAge ?? 0, dated) }
+                        let old = (entryAge ?? 0) >= reviewDays
+                        findings.append(Finding(
+                            category: .artifacts, path: entry, ageDays: entryAge, tier: old ? .safe : .review,
+                            reason: old ? "\(what), \(entryAge ?? 0) days old: past the \(reviewDays) days its evidence is kept"
+                                        : "\(what), \(entryAge ?? 0) days old: evidence is kept for \(reviewDays) days",
+                            action: .delete))
+                        continue
+                    }
                     findings.append(Finding(
-                        category: .artifacts, path: entry, ageDays: entryAge, tier: .review,
-                        reason: "one \(name.dropLast()) folder, \(entryAge ?? 0) days old: test results, copies and evidence from that run",
+                        category: .artifacts, path: entry, ageDays: entryAge, tier: repoIdle ? .safe : .review,
+                        reason: "\(what), \(entryAge ?? 0) days old: test results, copies and evidence from that run"
+                            + (repoIdle ? "; nobody has worked in the repository for \(idle ?? 0) days" : ""),
                         action: .delete))
                 }
             } else {
-                findings.append(Finding(category: .artifacts, path: child, ageDays: age, tier: .review,
-                                        reason: "part of a git-ignored output folder", action: .delete))
+                findings.append(Finding(category: .artifacts, path: child, ageDays: age, tier: repoIdle ? .safe : .review,
+                                        reason: repoIdle ? "part of a git-ignored output folder; nobody has worked in the repository for \(idle ?? 0) days"
+                                                         : "part of a git-ignored output folder", action: .delete))
             }
         }
         // The newest archive of each app is the shipping build: its dSYMs symbolicate today's crash reports.

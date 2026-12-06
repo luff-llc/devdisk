@@ -107,13 +107,18 @@ public struct PressroomLeases: Sendable {
         return String(cString: real).lowercased()
     }
 
-    /// The lease covering `path`, including a lease on its parent or descendant.
+    /// The lease covering `path`, including a lease on its parent or descendant. A cache claim
+    /// covers its folder and everything deeper, but not the folder's direct children: the cache
+    /// rule judges each of those by when it was last used.
     public func covering(_ path: String, except id: String? = nil) -> Lease? {
         let target = Self.pathKey(path)
+        let parent = (target as NSString).deletingLastPathComponent
         return leases.first { lease in
-            lease.id != id && lease.paths.contains { leased in
+            let cache = Claims.claimKind(of: lease) == .cache
+            return lease.id != id && lease.paths.contains { leased in
                 let leased = Self.pathKey(leased)
-                return Files.contains(leased, target) || Files.contains(target, leased)
+                if Files.contains(target, leased) { return true }
+                return Files.contains(leased, target) && !(cache && parent == leased)
             }
         }
     }

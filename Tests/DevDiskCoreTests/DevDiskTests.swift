@@ -478,6 +478,12 @@ final class DevDiskTests: XCTestCase {
         let newArchive = try make("home/projects/app/build/releases/1.1-2/App.xcarchive", daysOld: 35)
         let receipts = try make("home/projects/app/build/releases/1.0-1", file: "upload.json")
         let review = try make("home/projects/app/build/reviews/2026-10-01-search", daysOld: 40)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let recentName = formatter.string(from: Date().addingTimeInterval(-5 * 86400))
+        let olderName = formatter.string(from: Date().addingTimeInterval(-20 * 86400))
+        let recent = try make("home/projects/app/build/reviews/\(recentName)-player", daysOld: 2)
+        let touched = try make("home/projects/app/build/reviews/\(olderName)-search", daysOld: 2)
         try "build/\n".write(toFile: app + "/.gitignore", atomically: true, encoding: .utf8)
         git("init", "-q", in: app)
 
@@ -487,12 +493,14 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(tier(app + "/build/releases"), .info)
         XCTAssertEqual(tier(oldArchive), .safe)
         XCTAssertEqual(tier(newArchive), .review, "the newest archive of an app is kept even when old")
-        XCTAssertEqual(tier(review), .review)
+        XCTAssertEqual(tier(review), .safe, "a review folder is kept for 14 days")
+        XCTAssertEqual(tier(recent), .review, "a review dated 5 days ago stays")
+        XCTAssertEqual(tier(touched), .safe, "a review dated 20 days ago is old, even if it changed since")
         XCTAssertNil(tier(receipts), "a release folder holding receipts is never offered")
         var all = CleanRequest()
         all.categories = Set(DevDiskCore.Category.allCases)
         let chosen = Cleaner.select(findings, all).map(\.path)
-        XCTAssertEqual(chosen, [oldArchive], "a safe clean takes the old archive and nothing beside it")
+        XCTAssertEqual(Set(chosen), [oldArchive, review, touched], "a safe clean takes the old archive and old reviews, nothing beside them")
     }
 
     func testUploadReceiptDecidesArchive() throws {
@@ -916,6 +924,84 @@ final class DevDiskTests: XCTestCase {
         let findings = Scanner.scan(try options([.tmp])).findings
         XCTAssertEqual(findings.first { $0.path.hasSuffix("/tmp/clean") }?.tier, .safe)
         XCTAssertEqual(findings.first { $0.path.hasSuffix("/tmp/untracked") }?.tier, .review)
+    }
+
+    func testACacheClaimFreesOnlyEntriesUnusedPastItsKeepDays() throws {
+        var o = try options([.caches])
+        let store = try claimStore(o)
+        let cache = base.appendingPathComponent("home/ci/wt").path
+        let stale = try make("home/ci/wt/stale", daysOld: 5)
+        let fresh = try make("home/ci/wt/fresh", daysOld: 1)
+        let stamped = try make("home/ci/wt/stamped", daysOld: 5)
+        fm.createFile(atPath: stamped + "/.devdisk-used", contents: nil)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-5 * 86400)], ofItemAtPath: stamped)
+        let jobbed = try make("home/ci/wt/jobbed", daysOld: 5)
+        let deep = try make("home/ci/wt/fresh/target", daysOld: 9)
+
+        // A detached worktree of a bare mirror counts as pushed when its commit is on a branch there.
+        let mirror = base.appendingPathComponent("home/ci/repos/app.git").path
+        let seed = base.appendingPathComponent("seed").path
+        try fm.createDirectory(atPath: seed, withIntermediateDirectories: true)
+        git("init", "-q", "-b", "main", in: seed)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c", in: seed)
+        git("clone", "-q", "--mirror", seed, mirror, in: base.path)
+        let pushed = cache + "/pushed", local = cache + "/local"
+        git("worktree", "add", "-q", "--detach", pushed, "main", in: mirror)
+        git("worktree", "add", "-q", "--detach", local, "main", in: mirror)
+        git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "only here", in: local)
+        XCTAssertEqual(Rules.linkedWorktreeRepository(pushed), mirror)
+        let old = Date().addingTimeInterval(-5 * 86400)
+        for path in [pushed, local] { try fm.setAttributes([.modificationDate: old], ofItemAtPath: path) }
+
+        _ = try Claims.claim([cache], kind: .cache, holder: Claims.holder("ci", scope: nil) + "#keep=3", ttl: 3600, store: store)
+        _ = try store.add(jobbed, kind: .build, holder: "pressroom-job", ttl: 3600)
+        o.pressroom = store.live()
+        XCTAssertEqual(o.pressroom?.leases.compactMap(Claims.keepDays), [3])
+
+        let findings = Scanner.scan(o).findings
+        let tier = { (path: String) in findings.first { $0.path == path }?.tier }
+        XCTAssertEqual(tier(stale), .safe, "unused for 5 days, kept for 3")
+        XCTAssertEqual(tier(fresh), .info, "used yesterday")
+        XCTAssertEqual(tier(stamped), .info, "the stamp says it was used today")
+        XCTAssertEqual(tier(jobbed), .info, "a job's lease keeps it")
+        XCTAssertEqual(tier(pushed), .safe)
+        XCTAssertEqual(tier(local), .review, "a commit only this worktree has would be lost")
+        let deepFinding = Finding(category: .caches, path: deep, tier: .safe, reason: "", action: .delete)
+        XCTAssertEqual(Protection.apply([deepFinding], o, activity: Activity()).first?.tier, .info,
+                       "below a direct child, the claim still protects")
+        XCTAssertNotNil(o.pressroom?.covering(cache), "the folder itself stays claimed")
+
+        let done = try Claims.finish(owner: "ci", apply: true, options: o, store: store, selection: .all)
+        XCTAssertEqual(done.map(\.outcome), ["released"])
+        XCTAssertTrue(fm.fileExists(atPath: stale), "finish never removes a cache folder")
+        XCTAssertTrue(Claims.live(store).isEmpty)
+    }
+
+    func testBuildOutputInAnIdleRepositoryIsSafe() throws {
+        let o = try options([.artifacts])
+        let app = base.appendingPathComponent("home/projects/idle").path
+        let plain = try make("home/projects/idle/dist", daysOld: 1)
+        let part = try make("home/projects/idle/build/host-tests", daysOld: 1)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let review = try make("home/projects/idle/build/reviews/\(formatter.string(from: Date()))-today", daysOld: 0)
+        try "build/\ndist/\n".write(toFile: app + "/.gitignore", atomically: true, encoding: .utf8)
+        git("init", "-q", "-b", "main", in: app)
+        let past = Date().addingTimeInterval(-20 * 86400)
+        let commit = Process()
+        commit.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        commit.arguments = ["-C", app, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c"]
+        commit.environment = ["GIT_COMMITTER_DATE": "@\(Int(past.timeIntervalSince1970)) +0000", "PATH": "/usr/bin:/bin"]
+        try commit.run()
+        commit.waitUntilExit()
+        let tier = { (path: String) in Scanner.scan(o).findings.first { $0.path == path }?.tier }
+        XCTAssertEqual(tier(plain), .review, "the index changed today")
+
+        try fm.setAttributes([.modificationDate: past], ofItemAtPath: app + "/.git/index")
+        XCTAssertEqual(Rules.repoIdleDays(app, now: Date()), 20)
+        XCTAssertEqual(tier(plain), .safe, "nobody has worked here for 20 days")
+        XCTAssertEqual(tier(part), .safe)
+        XCTAssertEqual(tier(review), .review, "a review from today stays, however idle the repository")
     }
 
     func testAPressroomOlderThanTwoIsNeverUsed() {
