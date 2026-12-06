@@ -931,6 +931,38 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(finding?.action, .command(["git", "-C", "/repos/main", "worktree", "remove", wt]))
     }
 
+    func testWhereRecordsSizesAndShowsWhatGrew() throws {
+        try make("home/data/logs/app", file: "a.bin")
+        try make("home/data/logs/app/deep/deeper", file: "b.bin")
+        try make("home/data/cache", file: "c.bin")
+        let root = base.appendingPathComponent("home").path
+        let first = Where.scan(root, depth: 4, budget: 60)
+        XCTAssertTrue(first.finished)
+        XCTAssertEqual(first.sizes[root], first.tree.bytes)
+        XCTAssertNotNil(first.sizes[root + "/data/logs/app/deep"], "folders down to the depth asked are recorded")
+        XCTAssertEqual(first.sizes[root + "/data"], (first.sizes[root + "/data/logs"] ?? 0) + (first.sizes[root + "/data/cache"] ?? 0))
+
+        let url = base.appendingPathComponent("state/where.json")
+        Where.save(WhereSnapshot(root: root, at: Date(), sizes: first.sizes), to: url)
+        let before = try XCTUnwrap(Where.load(url))
+        fm.createFile(atPath: root + "/data/logs/app/grown.bin", contents: Data(count: 1 << 20))
+        try make("home/data/logs/new", file: "n.bin")
+        let second = Where.scan(root, depth: 4, budget: 60)
+        let grew = Where.growth(from: before, to: second.sizes, minimum: 512 << 10).map(\.path)
+        XCTAssertEqual(grew, [root, root + "/data", root + "/data/logs", root + "/data/logs/app"])
+        XCTAssertFalse(grew.contains(root + "/data/cache"))
+        XCTAssertEqual(Where.growth(from: before, to: second.sizes, minimum: 1).first { $0.path == root + "/data/logs/new" }?.before, 0,
+                       "a new folder counts from zero")
+
+        // Out of time, a scan stops and says its sizes are lower bounds; nothing cut is recorded.
+        let cut = Where.scan(root, depth: 4, budget: 0.000_001)
+        XCTAssertFalse(cut.finished)
+        XCTAssertEqual(cut.tree.partial, true)
+        XCTAssertNil(cut.sizes[root])
+        XCTAssertFalse(Walker.measure(root, deadline: Walker.clock()).complete)
+        XCTAssertTrue(Walker.measure(root, deadline: Walker.deadline(in: 60)).complete)
+    }
+
     func testWorktreeIsSafeOnlyWhenNothingWouldBeLost() throws {
         let repo = base.appendingPathComponent("home/projects/repo").path
         let remote = base.appendingPathComponent("remote.git").path

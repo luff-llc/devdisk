@@ -12,9 +12,12 @@ public struct CleanResult: Codable, Sendable {
 struct CleanReport: Codable {
     let freedBytes: Int64
     let results: [CleanResult]
+    /// What the scan's time budget cut short (see `ScanReport.unfinished`).
+    let unfinished: [String]
 
-    init(results: [CleanResult]) {
+    init(results: [CleanResult], unfinished: [String] = []) {
         self.results = results
+        self.unfinished = unfinished
         self.freedBytes = results.filter { $0.outcome == "removed" }.reduce(0) { $0 + $1.bytes }
     }
 }

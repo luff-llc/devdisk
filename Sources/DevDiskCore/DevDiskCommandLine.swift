@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.10.2"
+    public static let version = "0.10.3"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development
@@ -13,8 +13,11 @@ public enum DevDiskCommandLine {
       devdisk scan   [filters] [--json]       list what is using space, by category and tier
       devdisk clean  <selection> [--apply]    remove findings; a dry run unless --apply is given
       devdisk sim    <status|acquire|release|reap>   shared simulator pool; see `devdisk sim help`
-      devdisk where [path] [--depth 4] [--min-size 2G] [--json]   size tree of a folder (default home),
-                                              opening every part over --min-size, rule or no rule
+      devdisk where [path] [--depth 4] [--min-size 2G] [--budget 60s] [--json]   size tree of a folder
+                                              (default home), opening every part over --min-size, rule or
+                                              no rule. Stops after --budget (0 = none) and says so.
+      devdisk where [path] --growth [--min-size 200M]   folders that grew since the last `where` of
+                                              that folder; every scan is saved for the next
       devdisk hidden [--json]                 space no scan can see: in use on the volume minus everything
                                               readable, the root-only folders behind the gap, Spotlight's state
       devdisk claim <path>... [--kind build|scratch|worktree]   mark what this session created
@@ -32,6 +35,8 @@ public enum DevDiskCommandLine {
       --exclude <glob>      never offer this path or glob (also read from ~/.config/devdisk/exclude)
       --no-cache            measure every size now instead of reusing sizes from the last hour
       --cache-ttl <time>    how long a measured size is reused (default 1h)
+      --budget <time>       stop scanning after this long: unfinished rules offer nothing and late
+                            sizes are lower bounds (default 60s with --need, otherwise none; 0 = none)
 
     SELECTION (clean)
       --category <name>     every safe finding in the category
@@ -63,6 +68,7 @@ public enum DevDiskCommandLine {
         var request = CleanRequest()
         var json = false, top = 40, allSafe = false, useCache = true
         var need: Int64?, floor: Int64?, whereDepth = 4
+        var budget: TimeInterval?, growth = false, minGiven = false
         var categories: Set<Category> = []
         var roots: [URL] = []
         var excludes: [String] = []
@@ -91,6 +97,7 @@ public enum DevDiskCommandLine {
             case "--min-size":
                 guard let bytes = value().flatMap(parseBytes) else { return fail("--min-size needs a size such as 500M") }
                 options.minBytes = bytes
+                minGiven = true
             case "--older-than":
                 guard let days = value().flatMap(parseDays) else { return fail("--older-than needs days such as 7d") }
                 options.artifactDays = days
@@ -109,6 +116,10 @@ public enum DevDiskCommandLine {
             case "--floor":
                 guard let bytes = value().flatMap(parseBytes) else { return fail("--floor needs a size such as 20G") }
                 floor = bytes
+            case "--budget":
+                guard let t = value().flatMap(parseDuration) else { return fail("--budget needs a duration such as 60s (0 for none)") }
+                budget = t
+            case "--growth": growth = true
             case "--no-cache": useCache = false
             case "--cache-ttl":
                 guard let ttl = value().flatMap(parseDuration) else { return fail("--cache-ttl needs a duration such as 1h") }
@@ -125,6 +136,8 @@ public enum DevDiskCommandLine {
             }
         }
         if !roots.isEmpty { options.roots = roots }
+        // Making room must never hold a job for minutes: --need scans get a minute unless told otherwise.
+        options.budget = (budget ?? (need != nil ? 60 : 0)) > 0 ? (budget ?? 60) : nil
         options.excludes = Protection.loadExcludes(home: options.home) + excludes
         if useCache { options.sizeCache = LeaseStore(home: options.home).url.deletingLastPathComponent().appendingPathComponent("sizes.json") }
 
@@ -148,11 +161,39 @@ public enum DevDiskCommandLine {
             return plan.enough ? 0 : 3
         case "where":
             let root = request.paths.first ?? args.first ?? options.home.path
-            let minimum = options.minBytes == 100 << 20 ? Int64(2) << 30 : options.minBytes
-            let node = Where.tree(root, depth: whereDepth, open: minimum)
-            if json { emit(node) } else {
+            let defaultMinimum = growth ? Int64(200) << 20 : Int64(2) << 30
+            let minimum = minGiven ? options.minBytes : defaultMinimum
+            let scan = Where.scan(root, depth: whereDepth, budget: budget ?? 60)
+            let url = Where.snapshotURL(root: root, home: options.home)
+            let previous = Where.load(url)
+            // Each scan is saved; a cut-short scan only adds what it measured to the last one.
+            var saved = WhereSnapshot(root: root, at: Date(), sizes: scan.sizes)
+            if !scan.finished, let previous {
+                saved.sizes = previous.sizes.merging(scan.sizes) { _, new in new }
+            }
+            Where.save(saved, to: url)
+            let note = scan.finished ? nil
+                : "not finished: the \(Int(budget ?? 60))s budget ran out, so sizes marked + are lower bounds (raise --budget to finish)"
+            if growth {
+                guard let previous else {
+                    Swift.print("no earlier scan of \(root); saved this one (\(scan.seconds)s). Run again later to see what grew.")
+                    if let note { Swift.print(note) }
+                    return 0
+                }
+                let rows = Where.growth(from: previous, to: scan.sizes, minimum: minimum)
+                if json { emit(rows) } else {
+                    let since = formatDuration(Date().timeIntervalSince(previous.at))
+                    var lines = ["grew by \(formatBytes(minimum)) or more in the last \(since) (scan took \(scan.seconds)s):"]
+                    if rows.isEmpty { lines.append("  nothing") } else { Where.printGrowth(rows, root: root, out: &lines) }
+                    if let note { lines.append(note) }
+                    Swift.print(lines.joined(separator: "\n"))
+                }
+                return 0
+            }
+            if json { emit(scan.tree) } else {
                 var lines: [String] = []
-                Where.print(node, minimum: minimum, out: &lines)
+                Where.print(scan.tree, minimum: minimum, out: &lines)
+                if let note { lines.append(note) }
                 Swift.print(lines.joined(separator: "\n"))
             }
         case "hidden":
@@ -179,9 +220,13 @@ public enum DevDiskCommandLine {
             if request.paths.isEmpty { options.categories = categories }
             options.minBytes = min(options.minBytes, request.paths.isEmpty ? options.minBytes : 0)
             let before = VolumeStatus.read()
-            let results = Cleaner.clean(Scanner.scan(options).findings, request, options: options)
+            let report = Scanner.scan(options)
+            if !report.unfinished.isEmpty {
+                FileHandle.standardError.write(Data("devdisk: the \(Int(options.budget ?? 0))s scan budget ran out; left out: \(report.unfinished.joined(separator: ", ")) (sizes are lower bounds)\n".utf8))
+            }
+            let results = Cleaner.clean(report.findings, request, options: options)
             if json {
-                if request.needBytes != nil { emit(CleanReport(results: results)) }
+                if request.needBytes != nil { emit(CleanReport(results: results, unfinished: report.unfinished)) }
                 else { emit(results) }
             } else {
                 printClean(results, apply: request.apply, before: before)

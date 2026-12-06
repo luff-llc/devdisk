@@ -76,7 +76,11 @@ func parallelMap<T, R>(_ items: [T], width: Int = 16, _ body: @escaping (T) -> R
 enum Sizer {
     /// Allocated size of each path. Hard links are counted once per top-level path, and a
     /// path nested inside another requested path is measured in the same pass as its parent.
-    static func sizes(_ paths: [String]) -> [String: Int64] {
+    static func sizes(_ paths: [String]) -> [String: Int64] { sizes(paths, deadline: nil).sizes }
+
+    /// As `sizes`, stopping walks at `deadline`; paths whose walk was cut come back in `cut`,
+    /// with a lower bound for their size.
+    static func sizes(_ paths: [String], deadline: UInt64?) -> (sizes: [String: Int64], cut: Set<String>) {
         let wanted = Set(paths)
         // Map each top-most path to the requested paths nested inside it.
         var groups: [String: Set<String>] = [:]
@@ -92,16 +96,18 @@ enum Sizer {
         // Largest groups tend to be the ones with nested findings; start them first.
         let roots = groups.keys.sorted { (groups[$0]?.count ?? 0) > (groups[$1]?.count ?? 0) }
         var result: [String: Int64] = [:]
+        var cut: Set<String> = []
         let lock = NSLock()
         DispatchQueue.concurrentPerform(iterations: roots.count) { index in
             let root = roots[index]
-            let measured = Walker.measure(root, watch: groups[root] ?? [])
+            let measured = Walker.measure(root, watch: groups[root] ?? [], deadline: deadline)
             lock.lock()
             result[root] = measured.total
             result.merge(measured.watched) { a, _ in a }
+            if !measured.complete { cut.insert(root); cut.formUnion(groups[root] ?? []) }
             lock.unlock()
         }
-        return result
+        return (result, cut)
     }
 }
 
