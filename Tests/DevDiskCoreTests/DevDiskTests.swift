@@ -917,4 +917,27 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(findings.first { $0.path.hasSuffix("/tmp/clean") }?.tier, .safe)
         XCTAssertEqual(findings.first { $0.path.hasSuffix("/tmp/untracked") }?.tier, .review)
     }
+
+    func testAPressroomOlderThanTwoIsNeverUsed() {
+        XCTAssertEqual(Rules.pressroomVersion("pressroom 0.2.2\n"), [0, 2, 2])
+        XCTAssertNil(Rules.pressroomVersion("pressroom: unknown command version\n"), "0.1 has no version command")
+        XCTAssertTrue(Rules.isUsable([0, 2, 2]))
+        XCTAssertTrue(Rules.isUsable([1, 0]))
+        XCTAssertFalse(Rules.isUsable([0, 1, 0]))
+        XCTAssertFalse(Rules.isUsable(nil))
+    }
+
+    func testAnOldSimulatorRuntimeXcodeNoLongerUsesIsSafe() {
+        let v = SimulatorRuntimes.version
+        let xcode: Set<[Int]> = [v("27.2")]
+        XCTAssertTrue(SimulatorRuntimes.superseded(version: v("27.0"), newest: v("27.2"), xcodeNeeds: xcode, active: false))
+        XCTAssertFalse(SimulatorRuntimes.superseded(version: v("27.2"), newest: v("27.2"), xcodeNeeds: xcode, active: false),
+                       "the newest runtime stays")
+        XCTAssertFalse(SimulatorRuntimes.superseded(version: v("27.0"), newest: v("27.2"), xcodeNeeds: xcode, active: true),
+                       "a booted or leased simulator runs on it")
+        XCTAssertFalse(SimulatorRuntimes.superseded(version: v("27.0"), newest: v("27.2"), xcodeNeeds: [v("27.0"), v("27.2")], active: false),
+                       "an installed Xcode still builds for it")
+        XCTAssertEqual(v("27.0"), v("27"))
+        XCTAssertEqual(SimulatorRuntimes.platform("com.apple.platform.iphonesimulator"), "iphonesimulator")
+    }
 }

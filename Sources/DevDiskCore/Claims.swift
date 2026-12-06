@@ -207,7 +207,7 @@ struct ClaimStore {
     func live() -> PressroomLeases { PressroomLeases.load(from: folder) }
 
     func withLock<T>(_ body: () throws -> T) throws -> T {
-        guard tool != nil else { throw ClaimError("devdisk needs pressroom for claims") }
+        guard tool != nil else { throw ClaimError(Rules.pressroomProblem() ?? "devdisk needs pressroom for claims") }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         // Protect concurrent claim renewals and finishes against each other. Pressroom still
@@ -233,7 +233,7 @@ struct ClaimStore {
     }
 
     private func run(_ args: [String]) throws -> String {
-        guard let tool else { throw ClaimError("devdisk needs pressroom for claims") }
+        guard let tool else { throw ClaimError(Rules.pressroomProblem() ?? "devdisk needs pressroom for claims") }
         var environment = ProcessInfo.processInfo.environment
         environment["PRESSROOM_HOME"] = folder.path
         let result = Shell.run(tool, args, timeout: 30, environment: environment, includeStderr: true)
@@ -317,7 +317,7 @@ enum ClaimCommand {
         do {
             switch command {
             case "claim":
-                guard store.tool != nil else { return fail("devdisk needs pressroom for claims") }
+                guard store.tool != nil else { return fail(Rules.pressroomProblem() ?? "devdisk needs pressroom for claims") }
                 guard let owner else { return fail("no owner: pass --owner or set DEVDISK_OWNER") }
                 guard !paths.isEmpty else { return fail("claim needs at least one path") }
                 for path in paths where !FileManager.default.fileExists(atPath: path) { return fail("\(path) does not exist") }

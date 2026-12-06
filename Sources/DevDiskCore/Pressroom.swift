@@ -168,12 +168,54 @@ extension Rules {
         }
     }
 
-    /// The `pressroom` command, if installed.
-    static func pressroomTool() -> String? {
+    /// The oldest pressroom devdisk works with: claims are its leases (kind `build`, no process).
+    static let minimumPressroom = [0, 2]
+
+    /// The first `pressroom` command on PATH (then the usual install folders) that is 0.2 or later.
+    /// An older one is never used quietly: `pressroomProblem` says which were passed over.
+    static func pressroomTool() -> String? { PressroomFinder.shared.tool }
+
+    /// Why no usable pressroom was found, naming any too old to use; nil when one was.
+    static func pressroomProblem() -> String? { PressroomFinder.shared.problem }
+
+    /// `pressroom 0.2.2` → [0, 2, 2]; nil for a pressroom too old to have `version`.
+    static func pressroomVersion(_ output: String) -> [Int]? {
+        let words = output.split(whereSeparator: { $0 == " " || $0 == "\n" })
+        guard words.count >= 2, words[0] == "pressroom" else { return nil }
+        let parts = words[1].split(separator: ".").compactMap { Int($0) }
+        return parts.isEmpty ? nil : parts
+    }
+
+    static func isUsable(_ version: [Int]?) -> Bool {
+        guard let version else { return false }
+        return version.lexicographicallyPrecedes(minimumPressroom) == false
+    }
+}
+
+/// Looks for pressroom once per run.
+final class PressroomFinder: @unchecked Sendable {
+    static let shared = PressroomFinder()
+    let tool: String?
+    let problem: String?
+
+    private init() {
         let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
         let folders = path.split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
-        return (folders + ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin"])
+        var seen: Set<String> = []
+        let candidates = (folders + ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.local/bin"])
             .map { $0 + "/pressroom" }
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .filter { FileManager.default.isExecutableFile(atPath: $0) && seen.insert($0).inserted }
+        var old: [String] = []
+        var found: String?
+        for candidate in candidates {
+            let run = Shell.run(candidate, ["version"], timeout: 10)
+            let version = run.status == 0 ? Rules.pressroomVersion(run.output) : nil
+            if Rules.isUsable(version) { found = candidate; break }
+            old.append("\(candidate) (\(version.map { $0.map(String.init).joined(separator: ".") } ?? "too old to report a version"))")
+        }
+        tool = found
+        if found != nil { problem = nil }
+        else if old.isEmpty { problem = "devdisk needs pressroom 0.2 or later, and none is installed: brew install luff-llc/tap/pressroom" }
+        else { problem = "devdisk needs pressroom 0.2 or later; passed over: " + old.joined(separator: ", ") + ". Upgrade: brew upgrade luff-llc/tap/pressroom" }
     }
 }

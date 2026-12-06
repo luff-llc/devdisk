@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DevDiskCommandLine {
-    public static let version = "0.10.0"
+    public static let version = "0.10.1"
 
     static let usage = """
     devdisk \(version): explain and reclaim disk space used by local development

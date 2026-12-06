@@ -9,6 +9,22 @@ def ts(v):
     if isinstance(v, (int, float)):  # Swift Date default: seconds since 2001
         return datetime.datetime(2001,1,1,tzinfo=datetime.timezone.utc) + datetime.timedelta(seconds=v)
     return datetime.datetime.fromisoformat(v.replace("Z","+00:00"))
+def version(text):
+    try: return tuple(int(x) for x in text.split()[1].split("."))
+    except Exception: return None
+# Order matters: pressroom 0.2 or later installed, its daemon restarted onto it, then devdisk 0.10.
+cli = subprocess.run(["pressroom", "version"], capture_output=True, text=True)
+if cli.returncode != 0 or (version(cli.stdout) or (0,)) < (0, 2, 2):
+    sys.exit("pressroom on PATH is older than 0.2.2: brew upgrade luff-llc/tap/pressroom, then run this again")
+st = subprocess.run(["pressroom", "status", "--json"], capture_output=True, text=True)
+if st.returncode != 0:
+    sys.exit("no pressroom daemon answers: start it (pressroom service restart), then run this again")
+daemon = json.loads(st.stdout).get("version")
+if not daemon or (version("pressroom " + daemon) or (0,)) < (0, 2, 2):
+    sys.exit(f"the running pressroom daemon is {daemon or 'older than 0.2.2'}: run `pressroom service restart`, then run this again")
+dd = subprocess.run(["devdisk", "--version"], capture_output=True, text=True)
+if (version("devdisk " + dd.stdout.strip()) or (0,)) < (0, 10):
+    sys.exit("devdisk is older than 0.10: brew upgrade luff-llc/tap/devdisk, then run this again")
 done = kept = 0
 for l in json.load(open(path)):
     if not l["kind"].startswith("claim:"): continue
