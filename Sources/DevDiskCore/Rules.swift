@@ -27,13 +27,18 @@ enum Rules {
                 let inUse = active.contains { Files.contains(path, $0) }
                 var finding = Finding(category: .tmp, path: path, ageDays: age, tier: .safe,
                                       reason: "temporary files untouched for \(age ?? 0) days", action: .delete)
-                // A linked git worktree must leave through git, so the repository's list stays true.
-                // Without --force, git refuses if the worktree has uncommitted changes.
+                // A linked git worktree must leave through git, so the repository's list stays true,
+                // and only when nothing in it would be lost.
+                var unsaved: String?
                 if type == .typeDirectory, let repo = linkedWorktreeRepository(path) {
                     finding.action = .command(["git", "-C", repo, "worktree", "remove", path])
                     finding.reason = "git worktree of \(repo), untouched for \(age ?? 0) days"
+                    if (age ?? 0) >= o.tmpDays, !inUse { unsaved = unsavedWork(worktree: path, repo: repo) }
                 }
-                if inUse {
+                if let unsaved {
+                    finding.tier = .review
+                    finding.reason = "git worktree with " + unsaved
+                } else if inUse {
                     finding.tier = .review
                     finding.reason = "a running process is working inside it"
                 } else if (age ?? 0) < o.tmpDays {
@@ -44,6 +49,28 @@ enum Rules {
             }
         }
         return findings
+    }
+
+    /// What removing a linked worktree would lose, or nil when it would lose nothing. Its branch
+    /// and the repository's stashes outlive it; what can be lost is uncommitted or untracked files
+    /// and commits that neither a remote nor the main checkout's HEAD reaches. A check that fails
+    /// or times out counts as something to lose.
+    static func unsavedWork(worktree path: String, repo: String) -> String? {
+        let mainHead = Shell.run("git", ["-C", repo, "rev-parse", "HEAD"], timeout: 20)
+        let merged = mainHead.status == 0 && Shell.run("git", ["-C", path, "merge-base", "--is-ancestor", "HEAD",
+            mainHead.output.trimmingCharacters(in: .whitespacesAndNewlines)], timeout: 20).status == 0
+        if !merged {
+            let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout: 20)
+            if unpushed.status != 0 || unpushed.output.trimmingCharacters(in: .whitespacesAndNewlines) != "0" {
+                return "commits that are neither merged nor pushed"
+            }
+        }
+        // `git status` reads the whole tree and is by far the slowest check, so it runs last.
+        // Untracked files are asked for explicitly, whatever status.showUntrackedFiles says.
+        let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "--untracked-files=normal"], timeout: 20)
+        if status.status != 0 { return "a status check that failed or timed out" }
+        if !status.output.isEmpty { return "uncommitted changes or untracked files" }
+        return nil
     }
 
     /// For a linked worktree, the main repository it belongs to.
@@ -214,42 +241,17 @@ enum Rules {
 
     private static func worktrees(ofRepo repo: String, _ o: Options) -> [Finding] {
         let listing = Shell.run("git", ["-C", repo, "worktree", "list", "--porcelain"], timeout: 20).output
-        var entries: [(path: String, head: String)] = []
-        for block in listing.components(separatedBy: "\n\n") {
-            var path = "", head = ""
-            for line in block.split(separator: "\n") {
-                if line.hasPrefix("worktree ") { path = String(line.dropFirst(9)) }
-                if line.hasPrefix("HEAD ") { head = String(line.dropFirst(5)) }
-            }
-            if !path.isEmpty { entries.append((path, head)) }
-        }
-        guard let main = entries.first, entries.count > 1 else { return [] }
-        return parallelMap(Array(entries.dropFirst())) { entry in
-            worktree(entry.path, head: entry.head, repo: repo, mainHead: main.head, o)
-        }.compactMap { $0 }
+        let paths = listing.split(separator: "\n").filter { $0.hasPrefix("worktree ") }.map { String($0.dropFirst(9)) }
+        // The first entry is the main checkout itself.
+        return parallelMap(Array(paths.dropFirst())) { worktree($0, repo: repo, o) }.compactMap { $0 }
     }
 
-    private static func worktree(_ path: String, head: String, repo: String, mainHead: String, _ o: Options) -> Finding? {
+    private static func worktree(_ path: String, repo: String, _ o: Options) -> Finding? {
         guard isDirectory(path) else { return nil }
         let age = Files.ageDays(path, now: o.now)
         var problems: [String] = []
         if (age ?? 0) < o.artifactDays { problems.append("activity within \(o.artifactDays) days") }
-        let merged = Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, mainHead], timeout: 20).status == 0
-        if !merged {
-            let unpushed = Shell.run("git", ["-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes"], timeout: 20)
-                .output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if unpushed != "0" { problems.append("commits that are neither merged nor pushed") }
-        }
-        // `git status` reads the whole tree and is by far the slowest check, so it runs only
-        // when the worktree would otherwise be safe. Some worktrees hang it; those stay undecided.
-        if problems.isEmpty {
-            let status = Shell.run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain"], timeout: 8)
-            if status.status != 0 {
-                problems.append("a status check that failed or timed out")
-            } else if !status.output.isEmpty {
-                problems.append("uncommitted changes")
-            }
-        }
+        else if let unsaved = unsavedWork(worktree: path, repo: repo) { problems.append(unsaved) }
         return Finding(
             category: .worktrees, path: path, ageDays: age, tier: problems.isEmpty ? .safe : .review,
             reason: problems.isEmpty ? "clean worktree whose commits are merged or pushed"

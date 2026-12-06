@@ -841,4 +841,48 @@ final class DevDiskTests: XCTestCase {
         let finding = Scanner.scan(o).findings.first { $0.path == wt }
         XCTAssertEqual(finding?.action, .command(["git", "-C", "/repos/main", "worktree", "remove", wt]))
     }
+
+    func testWorktreeIsSafeOnlyWhenNothingWouldBeLost() throws {
+        let repo = base.appendingPathComponent("home/projects/repo").path
+        let remote = base.appendingPathComponent("remote.git").path
+        try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: remote, withIntermediateDirectories: true)
+        git("init", "-q", "--bare", in: remote)
+        git("init", "-q", "-b", "main", in: repo)
+        git("remote", "add", "origin", remote, in: repo)
+        let commit = { (dir: String) in self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c", in: dir) }
+        commit(repo)
+        let wt = { (name: String) -> String in
+            let path = self.base.appendingPathComponent("tmp/" + name).path
+            self.git("worktree", "add", "-q", "--detach", path, in: repo)
+            return path
+        }
+        let clean = wt("clean")
+        XCTAssertNil(Rules.unsavedWork(worktree: clean, repo: repo), "clean, and its commit is the main checkout's")
+
+        let detached = wt("detached")
+        commit(detached)
+        XCTAssertEqual(Rules.unsavedWork(worktree: detached, repo: repo), "commits that are neither merged nor pushed",
+                       "a commit only a detached HEAD reaches would be lost")
+        git("push", "-q", "origin", "HEAD:refs/heads/kept", in: detached)
+        git("fetch", "-q", "origin", in: repo)
+        XCTAssertNil(Rules.unsavedWork(worktree: detached, repo: repo), "once pushed, nothing is lost")
+
+        let untracked = wt("untracked")
+        git("config", "status.showUntrackedFiles", "no", in: repo)
+        try "notes".write(toFile: untracked + "/notes.txt", atomically: true, encoding: .utf8)
+        XCTAssertEqual(Rules.unsavedWork(worktree: untracked, repo: repo), "uncommitted changes or untracked files",
+                       "untracked files count even when the repository hides them from status")
+
+        // The temporary-folder rule asks the same question of an old worktree.
+        let old = Date().addingTimeInterval(-10 * 86400)
+        for path in [clean, untracked] {
+            for child in try fm.contentsOfDirectory(atPath: path) + [""] {
+                try fm.setAttributes([.modificationDate: old], ofItemAtPath: path + "/" + child)
+            }
+        }
+        let findings = Scanner.scan(try options([.tmp])).findings
+        XCTAssertEqual(findings.first { $0.path.hasSuffix("/tmp/clean") }?.tier, .safe)
+        XCTAssertEqual(findings.first { $0.path.hasSuffix("/tmp/untracked") }?.tier, .review)
+    }
 }
