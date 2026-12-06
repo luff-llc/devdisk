@@ -126,6 +126,8 @@ Disk claims are Pressroom leases. `devdisk claim` requires Pressroom and default
 seven days. Claim the same path again with the same owner and scope to renew it.
 `devdisk finish --apply` handles the owner's unscoped claims. Use `--scope NAME` for
 one scope or `--all` for every scope. Kept paths retain their claims.
+Upgrading from devdisk 0.9: run `python3 -I scripts/convert-claims-0.10.py` once on each
+machine, after Pressroom 0.2 is installed, to turn the old claims into Pressroom leases.
 
 A finding is never `safe` while it is in use. After every scan devdisk checks the running
 processes and demotes a finding to `review` when:
