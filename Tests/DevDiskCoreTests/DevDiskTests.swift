@@ -549,6 +549,84 @@ final class DevDiskTests: XCTestCase {
         XCTAssertEqual(tier((keys as NSString).deletingLastPathComponent), .review, "a target folder with program keypairs is not regenerable")
     }
 
+    func testDirtyWorktreeGoesOnlyWhenEveryChangeIsAlreadyPushed() throws {
+        let repo = base.appendingPathComponent("home/projects/pushed").path
+        let remote = base.appendingPathComponent("pushed.git").path
+        let other = base.appendingPathComponent("elsewhere").path
+        try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: remote, withIntermediateDirectories: true)
+        git("init", "-q", "--bare", in: remote)
+        git("init", "-q", "-b", "main", in: repo)
+        git("remote", "add", "origin", remote, in: repo)
+        let write = { (dir: String, name: String, text: String) in
+            try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
+        }
+        let commit = { (dir: String) in
+            self.git("add", "-A", in: dir)
+            self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c", in: dir)
+        }
+        write(repo, "a.txt", "one\n")
+        write(repo, "gone.txt", "old\n")
+        commit(repo)
+        git("push", "-q", "origin", "main", in: repo)
+        git("fetch", "-q", "origin", in: repo)
+        let wt = base.appendingPathComponent("tmp/r5-codex").path
+        git("worktree", "add", "-q", "--detach", wt, in: repo)
+        // The worktree's changes: one edit, one new file, one deletion, and an ignored file.
+        write(wt, "a.txt", "two\n")
+        write(wt, "new.txt", "fresh\n")
+        try fm.removeItem(atPath: wt + "/gone.txt")
+        try "build.log\n".write(toFile: base.appendingPathComponent("excludes").path, atomically: true, encoding: .utf8)
+        git("config", "core.excludesFile", base.appendingPathComponent("excludes").path, in: repo)
+        write(wt, "build.log", "noise\n")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"),
+                       "nothing pushed yet")
+
+        // Someone commits the same changes elsewhere, but only part of them, and pushes.
+        git("clone", "-q", remote, other, in: base.path)
+        write(other, "a.txt", "two\n")
+        commit(other)
+        git("push", "-q", "origin", "HEAD:refs/heads/partial", in: other)
+        git("fetch", "-q", "origin", in: repo)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"),
+                       "a partial match keeps it")
+
+        // Then all of it: the edit, the new file and the deletion.
+        write(other, "new.txt", "fresh\n")
+        try fm.removeItem(atPath: other + "/gone.txt")
+        commit(other)
+        git("push", "-q", "origin", "HEAD:refs/heads/feature", in: other)
+        git("fetch", "-q", "origin", in: repo)
+        guard case .pushed(let sha) = Rules.worktreeState(worktree: wt, repo: repo) else {
+            return XCTFail("every change is in a pushed commit")
+        }
+        XCTAssertEqual(sha.count, 10)
+        XCTAssertEqual(Rules.WorktreeState.pushed(sha).note, "changes already pushed in \(sha)")
+
+        // Out of time: kept.
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo, budget: 0),
+                       .unsaved("uncommitted changes or untracked files (no time left to compare them with pushed commits)"))
+
+        // An untracked file found in no pushed commit: kept.
+        write(wt, "notes.txt", "mine\n")
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo), .unsaved("uncommitted changes or untracked files"))
+        try fm.removeItem(atPath: wt + "/notes.txt")
+
+        // A stash on its branch: kept.
+        git("checkout", "-q", "-b", "r5", in: wt)
+        write(wt, "stashed.txt", "later\n")
+        git("stash", "push", "-q", "-u", "-m", "x", "--", "stashed.txt", in: wt)
+        XCTAssertEqual(Rules.worktreeState(worktree: wt, repo: repo),
+                       .unsaved("uncommitted changes or untracked files, and a stash on its branch"))
+        git("stash", "drop", "-q", in: wt)
+
+        // Removal asks again, and forces only what is pushed.
+        let removed = Rules.removeWorktree(wt, repo: repo)
+        XCTAssertTrue(removed.ok, removed.detail)
+        XCTAssertTrue(removed.detail.hasPrefix("changes already pushed in "), removed.detail)
+        XCTAssertFalse(fm.fileExists(atPath: wt))
+    }
+
     // MARK: Split folders, pressroom, volume
 
     private func git(_ args: String..., in dir: String) {

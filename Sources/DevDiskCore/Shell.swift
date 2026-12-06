@@ -10,7 +10,8 @@ enum Shell {
     @discardableResult
     /// A tool that outlives `timeout` seconds is terminated and reported with status -1.
     static func run(_ executable: String, _ arguments: [String], cwd: String? = nil, timeout: Double = 900,
-                    environment: [String: String]? = nil, includeStderr: Bool = false) -> ShellResult {
+                    environment: [String: String]? = nil, includeStderr: Bool = false,
+                    input: Data? = nil) -> ShellResult {
         let started = Date()
         let process = Process()
         if executable.hasPrefix("/") {
@@ -25,8 +26,16 @@ enum Shell {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = includeStderr ? pipe : FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        process.standardInput = stdin ?? FileHandle.nullDevice
         do { try process.run() } catch { return ShellResult(status: 127, output: "") }
+        if let stdin, let input {
+            // Written on its own thread, so a tool that answers as it reads cannot block us.
+            Thread.detachNewThread {
+                try? stdin.fileHandleForWriting.write(contentsOf: input)
+                try? stdin.fileHandleForWriting.close()
+            }
+        }
         let timedOut = Flag()
         let watchdog = DispatchWorkItem {
             timedOut.set()

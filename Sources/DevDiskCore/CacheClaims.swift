@@ -37,13 +37,14 @@ extension Rules {
                            action: .none)
         }
         if let repo = linkedWorktreeRepository(path) {
-            if let unsaved = unsavedWork(worktree: path, repo: repo) {
+            let state = worktreeState(worktree: path, repo: repo)
+            if case .unsaved(let unsaved) = state {
                 return Finding(category: .caches, path: path, ageDays: age, tier: .review,
                                reason: "cache worktree unused for \(formatDuration(idle)), but it has " + unsaved,
                                action: .command(["git", "-C", repo, "worktree", "remove", path]))
             }
             return Finding(category: .caches, path: path, ageDays: age, tier: .safe,
-                           reason: "cache worktree unused for \(formatDuration(idle)) (\(owner) keeps \(keepDays) days); clean, and its commit is merged or pushed",
+                           reason: "cache worktree unused for \(formatDuration(idle)) (\(owner) keeps \(keepDays) days); \(state.note ?? "")",
                            action: .command(["git", "-C", repo, "worktree", "remove", path]))
         }
         return Finding(category: .caches, path: path, ageDays: age, tier: .safe,
