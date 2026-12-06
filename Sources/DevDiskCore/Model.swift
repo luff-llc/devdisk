@@ -85,6 +85,9 @@ public struct Options: Sendable {
     public var sizeCache: URL?
     public var sizeCacheTTL: TimeInterval = 3600
     public var now = Date()
+    /// Seconds a scan may take. Rules still running when 60% of it is spent are left out (so
+    /// nothing they would offer is), and sizes measured after it are lower bounds. Nil: no limit.
+    public var budget: TimeInterval?
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
                 tmpDirs: [URL]? = nil, roots: [URL]? = nil,

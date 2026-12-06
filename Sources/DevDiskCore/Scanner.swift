@@ -46,6 +46,9 @@ public struct ScanReport: Codable, Sendable {
     /// How many sizes came from the cache instead of being measured in this run.
     public var sizesFromCache: Int
     public var seconds: Double
+    /// What the time budget cut short: rule categories left out, and `sizes` when some sizes
+    /// are lower bounds. Empty when the scan finished.
+    public var unfinished: [String] = []
 }
 
 /// Set DEVDISK_TRACE=1 to print how long each phase takes.
@@ -63,12 +66,34 @@ public enum Scanner {
             (.agents, Rules.agents), (.models, Rules.models), (.containers, Rules.containers),
         ].filter { o.categories.contains($0.0) }
 
-        var findings = parallelMap(rules) { rule -> [Finding] in
-            let ruleStart = Date()
-            let found = rule.1(o)
-            trace("rule \(rule.0.rawValue): \(found.count) candidates", since: ruleStart)
-            return found
-        }.flatMap { $0 }
+        let deadline = o.budget.map { Walker.deadline(in: $0) }
+        var unfinished: [String] = []
+        var findings: [Finding]
+        if let budget = o.budget {
+            // Rules run on their own threads; those not done in time are left out, and their
+            // threads end on their own.
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var found: [Int: [Finding]] = [:]
+            for (index, rule) in rules.enumerated() {
+                DispatchQueue.global().async(group: group) {
+                    let result = rule.1(o)
+                    lock.lock(); found[index] = result; lock.unlock()
+                }
+            }
+            _ = group.wait(timeout: .now() + budget * 0.6)
+            lock.lock()
+            findings = found.keys.sorted().flatMap { found[$0] ?? [] }
+            unfinished = rules.indices.filter { found[$0] == nil }.map { rules[$0].0.rawValue }
+            lock.unlock()
+        } else {
+            findings = parallelMap(rules) { rule -> [Finding] in
+                let ruleStart = Date()
+                let found = rule.1(o)
+                trace("rule \(rule.0.rawValue): \(found.count) candidates", since: ruleStart)
+                return found
+            }.flatMap { $0 }
+        }
         findings = Protection.apply(findings, o, activity: o.activity ?? Activity.current(home: o.home))
 
         var cache = o.sizeCache.map { SizeCache(url: $0, ttl: o.sizeCacheTTL) }
@@ -83,12 +108,13 @@ public enum Scanner {
         }
         let fromCache = sizes.count
         let sizeStart = Date()
-        let measured = Sizer.sizes(unmeasured)
+        let (measured, cut) = Sizer.sizes(unmeasured, deadline: deadline)
         trace("measured \(unmeasured.count) paths", since: sizeStart)
         for (path, bytes) in measured {
             sizes[path] = bytes
-            cache?.store(path, bytes: bytes, now: o.now)
+            if !cut.contains(path) { cache?.store(path, bytes: bytes, now: o.now) }
         }
+        if !cut.isEmpty { unfinished.append("sizes") }
         cache?.save(now: o.now)
         var small: [String: Int64] = [:]
         findings = findings.compactMap { finding in
@@ -104,7 +130,8 @@ public enum Scanner {
 
         return ScanReport(volume: .read(path: o.home.path), roots: o.roots.map(\.path), findings: findings,
                           totals: totals(findings), belowMinimum: small, sizesFromCache: fromCache,
-                          seconds: (Date().timeIntervalSince(started) * 10).rounded() / 10)
+                          seconds: (Date().timeIntervalSince(started) * 10).rounded() / 10,
+                          unfinished: unfinished)
     }
 
     /// Sums bytes per tier, skipping findings that live inside another counted finding.

@@ -14,10 +14,22 @@ enum Walker {
         var watched: [String: Int64] = [:]
         /// Directories that could not be opened (permission), when asked for. Their size is unknown.
         var unreadable: [String] = []
+        /// False when the deadline cut the walk short: `total` is then a lower bound.
+        var complete = true
+        /// Subtree totals of every directory down to `recordDepth` levels below the root whose
+        /// walk finished, keyed by path.
+        var recorded: [String: Int64] = [:]
     }
 
+    /// Now on a monotonic clock, in nanoseconds.
+    static func clock() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+
+    /// A deadline `seconds` from now on `clock()`.
+    static func deadline(in seconds: TimeInterval) -> UInt64 { clock() + UInt64(max(0, seconds) * 1e9) }
+
     /// Sizes `root` and, in the same pass, any `watch` directories nested inside it.
-    static func measure(_ root: String, watch: Set<String> = [], recordUnreadable: Bool = false) -> Measurement {
+    static func measure(_ root: String, watch: Set<String> = [], recordUnreadable: Bool = false,
+                        recordDepth: Int = -1, deadline: UInt64? = nil) -> Measurement {
         _ = noDownloads
         var info = stat()
         guard lstat(root, &info) == 0 else { return Measurement() }
@@ -28,9 +40,13 @@ enum Walker {
         guard fd >= 0 else { return Measurement(unreadable: recordUnreadable ? [root] : []) }
         let pass = Pass(device: info.st_dev, watch: watch)
         pass.recordUnreadable = recordUnreadable
+        pass.recordDepth = recordDepth
+        pass.deadline = deadline
         defer { pass.buffer.deallocate() }
-        let total = pass.walk(fd: fd, path: watch.isEmpty && !recordUnreadable ? nil : root)
-        return Measurement(total: total, watched: pass.watched, unreadable: pass.unreadable)
+        let tracked = !watch.isEmpty || recordUnreadable || recordDepth >= 0
+        let (total, complete) = pass.walk(fd: fd, path: tracked ? root : nil, depth: 0)
+        return Measurement(total: total, watched: pass.watched, unreadable: pass.unreadable,
+                           complete: complete, recorded: pass.recorded)
     }
 
     /// Cloud-only files (iCloud Drive, file providers) are placeholders that take no local space.
@@ -58,6 +74,9 @@ enum Walker {
         var recordUnreadable = false
         var unreadable: [String] = []
         var seenLinks: Set<UInt64> = []
+        var recordDepth = -1
+        var recorded: [String: Int64] = [:]
+        var deadline: UInt64?
         let capacity = 256 * 1024
         let buffer: UnsafeMutableRawPointer
 
@@ -67,8 +86,13 @@ enum Walker {
             buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 8)
         }
 
-        /// Returns the subtree total and closes `fd`. `path` is tracked only when something is watched.
-        func walk(fd: Int32, path: String?) -> Int64 {
+        /// Returns the subtree total, and whether the walk finished before the deadline, and
+        /// closes `fd`. `path` is tracked only when something is watched or recorded.
+        func walk(fd: Int32, path: String?, depth: Int) -> (Int64, Bool) {
+            if let deadline, Walker.clock() >= deadline {
+                close(fd)
+                return (0, false)
+            }
             var total: Int64 = 0
             var subdirectories: [String] = []
             var request = attrlist()
@@ -142,6 +166,7 @@ enum Walker {
                 }
             }
 
+            var complete = true
             for name in subdirectories {
                 let child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
                 let childPath = path.map { $0 + "/" + name }
@@ -149,12 +174,14 @@ enum Walker {
                     if recordUnreadable, errno == EACCES || errno == EPERM, let childPath { unreadable.append(childPath) }
                     continue
                 }
-                let size = walk(fd: child, path: childPath)
+                let (size, finished) = walk(fd: child, path: childPath, depth: depth + 1)
                 if let childPath, watch.contains(childPath) { watched[childPath] = size }
+                complete = complete && finished
                 total += size
             }
             close(fd)
-            return total
+            if complete, depth <= recordDepth, let path { recorded[path] = total }
+            return (total, complete)
         }
     }
 }
